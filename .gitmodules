@@ -1,0 +1,6 @@
+[submodule "extern/secp256k1"]
+	path = extern/secp256k1
+	url = https://github.com/bitcoin-core/secp256k1.git
+[submodule "extern/xkcp"]
+	path = extern/xkcp
+	url = https://github.com/XKCP/XKCP.git

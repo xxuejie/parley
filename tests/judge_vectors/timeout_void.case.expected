@@ -1,0 +1,9 @@
+state VOID_TIMEOUT
+reject 0
+slashed 0
+k_last 0 0
+forfeit 0 0
+settled p1 NONE NONE NONE NONE NONE NONE NONE NONE
+settled p2 NONE NONE NONE NONE NONE NONE NONE NONE
+tail p1 0
+tail p2 0

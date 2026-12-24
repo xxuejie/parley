@@ -1,0 +1,23 @@
+# Dedicated project opam switch (Frama-C)
+_opam/
+
+# TLA+ / TLC state dumps and generated files
+states/
+spec/states/
+*.old
+*.dump
+
+# Build artifacts
+build/
+*.o
+*.a
+*.so
+*.dylib
+*.wasm
+*.gcda
+*.gcno
+*.gcov
+*.profraw
+*.profdata
+.tlc-metadir/
+__pycache__/

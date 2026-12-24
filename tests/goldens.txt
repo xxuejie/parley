@@ -1,0 +1,25 @@
+# parley netlab goldens (adversarial scenarios with an asserted Judge verdict), one per line:
+#   name  expected-judge-state  parley_sim arguments
+# `make goldens` runs each with --expect on the verdict and replays the trace against the spec
+# with TLC. The network model is the host's (--loss / --snap-loss / --burst / --delay-ack); the
+# verdict is the Judge's. A Byzantine server that never posts the stall it is forced to build is
+# --byz-no-stall 1; a client whose local replay disagrees with the server's state_hash is --bad-replay.
+clean_lossy               SETTLED_OPTIMISTIC    --seed 7 --ticks 12 --loss 0.03 --snap-loss 0.03
+clean_lossy_delayed       SETTLED_OPTIMISTIC    --seed 3 --ticks 12 --loss 0.03 --snap-loss 0.05 --delay-ack 1
+forgery                   VOID_SERVER_FAULT     --seed 105 --ticks 12 --loss 0.0 --byz-server 1 --byz-players p2 --p-hook byz_player_equivocate --hook byz_server_forge --max-server-ops 2 --max-player-ops 2
+retro_drop                VOID_SERVER_FAULT     --seed 106 --ticks 12 --loss 0.2 --byz-server 1 --byz-players p2 --p-hook byz_player_equivocate --hook byz_server_retro_drop --max-server-ops 3 --max-player-ops 2
+equivocation              VOID_SERVER_FAULT     --seed 107 --ticks 12 --loss 0.0 --byz-server 1 --hook byz_server_equivocate --max-server-ops 1
+sore_loser                 SETTLED_UNILATERAL    --seed 111 --ticks 12 --loss 0.0 --byz-players p2 --p-hook byz_player_withhold_ack --max-player-ops 2
+sore_loser_disconnect     SETTLED_UNILATERAL    --seed 109 --ticks 12 --loss 0.05 --byz-players p2 --p-hook byz_player_disconnect --max-player-ops 1
+ack_withholding            SETTLED_UNILATERAL    --seed 12 --ticks 12 --loss 0.25 --witness 1 --byz-players p2 --p-hook byz_player_withhold_ack --byz-p 1.0 --max-player-ops 3
+straddle                  SETTLED_UNILATERAL    --seed 3 --ticks 12 --loss 0.25 --witness 1 --byz-players p2 --p-hook byz_player_withhold_ack --byz-p 1.0 --max-player-ops 3
+player_equivocation       SETTLED_OPTIMISTIC    --seed 3 --ticks 12 --loss 0.25 --byz-players p2 --p-hook byz_player_equivocate --max-player-ops 1
+server_stall              VOID_TIMEOUT          --seed 8 --ticks 8 --loss 0.0 --byz-server 1 --hook byz_server_stall_forever --max-server-ops 3
+censorship_witness        VOID_SERVER_FAULT     --seed 5 --ticks 12 --loss 0.0 --witness 1 --byz-server 1 --hook byz_server_live_censor --hook-every 1 --max-server-ops 4
+ckpt_withholding          VOID_SERVER_FAULT     --seed 101 --ticks 12 --loss 0.0 --byz-server 1 --hook byz_server_withhold_ckpt --byz-no-stall 1 --max-server-ops 1
+legitimate_stall          SETTLED_OPTIMISTIC    --seed 1 --ticks 12 --loss 0.0 --delay-ack 1
+legitimate_stall_long     SETTLED_OPTIMISTIC    --seed 3 --ticks 12 --loss 0.0 --delay-ack 2
+late_ack_framing          SETTLED_UNILATERAL    --seed 23 --ticks 12 --loss 0.1 --witness 1 --byz-players p2 --p-hook byz_player_withhold_ack --hook-every 1 --max-player-ops 4
+silent_freeze             VOID_DISPUTED         --seed 2 --ticks 12 --loss 0.0 --byz-server 1 --hook byz_server_live_censor --hook-every 1 --byz-no-stall 1 --max-server-ops 3
+burst_blackout            VOID_DISPUTED         --seed 5 --ticks 12 --loss 0.0 --burst 0.15
+optimistic_close_integrity SETTLED_ZK_COOP      --seed 1 --ticks 12 --loss 0.0 --bad-replay 0
