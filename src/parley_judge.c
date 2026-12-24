@@ -113,7 +113,7 @@ static uint32_t pj_t_allow(const parley_judge_t *j, uint32_t kl) {
 /* ChunkOf(t) == ((t - 1) div K) + 1 */
 static uint32_t pj_chunk_of(const parley_judge_t *j, uint32_t t) { return ((t - 1u) / j->k) + 1u; }
 
-static int pj_bitmap_test(const uint8_t *bm, uint32_t t) { return (int)((bm[t >> 3] >> (t & 7u)) & 1u); }
+static int pj_bitmap_test(const uint8_t *bm, uint32_t t) { return (((uint32_t)bm[t >> 3] >> (t & 7u)) & 1u) != 0u; }
 static void pj_bitmap_set(uint8_t *bm, uint32_t t) { bm[t >> 3] |= (uint8_t)((uint32_t)1u << (t & 7u)); }
 static size_t pj_bitmap_bytes(uint32_t max_ticks) { return ((size_t)max_ticks + 7u) / 8u; }
 

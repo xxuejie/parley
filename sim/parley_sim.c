@@ -822,8 +822,8 @@ static sim_case_t *sim_case_now(sim_world_t *w) {
   g_case_inputs.byz_players = g_byz_players;
   g_case_inputs.connected = w->connected;
   g_case_inputs.inbox = w->inbox;
-  g_case_inputs.witness = w->witness;
-  g_case_inputs.excused = w->excused;
+  g_case_inputs.witness = SIM_CONST_BITMAPS(w->witness);
+  g_case_inputs.excused = SIM_CONST_BITMAPS(w->excused);
   sim_case_build(cs, &g_case_inputs);
   return cs;
 }

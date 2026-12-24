@@ -1,0 +1,200 @@
+# CI for Parley. Every job is a gate from the Makefile; the tools are pinned to the versions
+# the project was verified with (TLC 2.19 in TLA+ tools v1.8.0, CBMC 6.11.0, Frama-C 33.0).
+#
+#   pull requests and pushes to main:
+#     tests (clang + gcc, ASan/UBSan) + Judge vectors   strip gate, libFuzzer, wasm32 runtime, MSan
+#     TLC trace replay (31 runs) + 19 goldens           exhaustive TLC: tla-fast + tla-sim
+#     DST swarm (1500 runs, 30 replays)                 CBMC (84 light harnesses + regression)
+#   pushes to main, nightly (03:17 UTC) and manual runs additionally:
+#     exhaustive TLC on all 5 configs (BothByz alone is 1-2 h on 4 cores)
+#     Frama-C EVA report (opam-built, cached)           10k-run swarm (400 replays)
+#
+# CBMC's two full round-trip harnesses (make cbmc-heavy) need ~34 GB RAM, more than a standard
+# runner has and more than a free account's larger runners provide: local only.
+#
+# Failing replay/swarm/CBMC jobs upload their traces and logs as artifacts.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ------------------------------------------------------------------ C core ----
+  tests:
+    name: tests (${{ matrix.cc }}, ASan/UBSan) + Judge vectors
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [clang, gcc]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: make -j"$(nproc)" CC=${{ matrix.cc }} test judge-vectors
+
+  clang-extras:
+    name: strip gate, libFuzzer, wasm32 runtime, MSan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: make -j"$(nproc)" check-strip fuzz wasm wasm-run
+      - run: make -j"$(nproc)" test-msan
+
+  # ---------------------------------------------------------------- CBMC --------
+  cbmc:
+    name: CBMC 6.11.0 (84 light harnesses + regression)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CBMC_RELEASE: cbmc-6.11.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: install CBMC (.deb from the release)
+        run: |
+          set -e
+          mkdir -p /tmp/cbmc && cd /tmp/cbmc
+          gh release download "$CBMC_RELEASE" -R diffblue/cbmc -p 'ubuntu-24.04-cbmc-*-Linux.deb'
+          sudo apt-get install -y ./*.deb
+          cbmc --version | head -n 1
+          goto-cc --version | head -n 1
+      - run: make cbmc cbmc_regression
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: cbmc-log
+          path: build/cbmc.log
+
+  # ------------------------------------------------------- TLA+ (TLC 2.19) ----
+  replay:
+    name: TLC trace replay (31 runs) + 19 goldens
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/setup-tlc
+        with:
+          heap: 6g
+      - run: make -j"$(nproc)" sim && make trace-replay trace-replay-byz goldens
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: replay-traces
+          path: build/traces/
+
+  tla-fast:
+    name: exhaustive TLC (Honest, ByzServerNone, ByzPlayers) + scaled simulation
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/setup-tlc
+        with:
+          heap: 10g
+      - run: make tla-fast tla-sim
+
+  tla-full:
+    name: exhaustive TLC, all 5 configs (incl. BothByz)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/setup-tlc
+        with:
+          heap: 10g
+      - run: make tla
+
+  # ---------------------------------------------------------- DST swarm ----
+  swarm:
+    name: DST swarm (1500 runs, 30 replays)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/setup-tlc
+        with:
+          heap: 3g
+      - run: make -j"$(nproc)" sim
+      - run: make swarm SWARM_RUNS=1500 SWARM_REPLAY_EVERY=50 SWARM_JOBS=3
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: swarm-traces
+          path: build/swarm/
+
+  swarm-10k:
+    name: DST swarm (10000 runs, 400 replays)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/setup-tlc
+        with:
+          heap: 3g
+      - run: make -j"$(nproc)" sim
+      - run: make swarm SWARM_RUNS=10000 SWARM_REPLAY_EVERY=25 SWARM_JOBS=3
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: swarm-traces
+          path: build/swarm/
+
+  # ------------------------------------------------------ Frama-C EVA ----
+  eva:
+    name: Frama-C 33.0 EVA report
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: cache the opam switch (frama-c 33.0 on OCaml 5.2.1)
+        uses: actions/cache@v4
+        with:
+          path: ~/.opam
+          key: opam-frama-c-33.0-ocaml-5.2.1-${{ runner.os }}
+      - name: build Frama-C
+        run: |
+          set -e
+          sudo apt-get update && sudo apt-get install -y opam graphviz
+          opam init --disable-sandboxing -a --bare
+          if ! opam switch list 2>/dev/null | grep -q '5\.2\.1'; then opam switch create 5.2.1 ocaml-base-compiler.5.2.1; fi
+          opam install --switch=5.2.1 -y --assume-depexts frama-c.33.0
+          opam env --switch=5.2.1 --set-switch > "$HOME/opam_env.sh"
+      - run: source ~/opam_env.sh && frama-c -version && make eva EVA=frama-c
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eva-report
+          path: build/eva/report.log

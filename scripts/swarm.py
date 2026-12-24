@@ -75,10 +75,15 @@ def main():
     ap.add_argument("--replay-every", type=int, default=50)
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     ap.add_argument("--seed", type=int, default=2026)
+    ap.add_argument("--workdir", default=None, help="keep run traces under this directory (CI uploads it on failure)")
     a = ap.parse_args()
     if not os.path.exists(SIM):
         sys.exit("build the DST first: make sim")
-    tmp = tempfile.mkdtemp(prefix="parley-swarm-")
+    if a.workdir:
+        os.makedirs(a.workdir, exist_ok=True)
+        tmp = tempfile.mkdtemp(prefix="run-", dir=a.workdir)
+    else:
+        tmp = tempfile.mkdtemp(prefix="parley-swarm-")
     rng = random.Random(a.seed)
     configs = [(i, config(rng)) for i in range(a.runs)]
     verdicts = collections.Counter(); failures = []; replayed = 0; replay_failures = []

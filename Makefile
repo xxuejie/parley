@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
+SHELL      := /bin/bash      # the recipes use bash (here-strings, process substitution)
 TLC       ?= tlc
+# wasm32 archive: llvm-ar (unversioned on most distros, versioned alongside clang on Ubuntu)
+LLVM_AR    ?= $(shell command -v llvm-ar 2>/dev/null || echo llvm-ar-$$(clang -dumpversion 2>/dev/null | cut -d. -f1))
+# CBMC harnesses run in parallel; the checkpoint round-trip alone peaks at ~34 GB RSS
+CBMC_JOBS  ?= $(shell nproc)
 TLA_SPEC  = spec/ParleyChannel.tla
 TLA_FLAGS = -workers auto -difftrace
 
-CC            = clang
+CC            = clang         # override on the command line (CC=gcc works too; CI tests both)
 CFLAGS_STRICT := -std=c99 -pedantic -Wall -Wextra -Werror -Wconversion -Wshadow \
                  -Wstrict-prototypes -Wmissing-prototypes -Wvla -Wdouble-promotion -Wcast-qual
 CFLAGS_PROD   := -O2 -DNDEBUG $(CFLAGS_STRICT)
@@ -49,9 +54,15 @@ CFLAGS_XKCP    := $(CFLAGS_VENDOR) $(XKCP_INC)
 BUILD     := build
 PROD      := $(BUILD)/prod
 TEST      := $(BUILD)/test
+# object lists: defined BEFORE every rule that names them (make expands prerequisites at
+# parse time, so a later := would silently leave a rule with no object prerequisites)
+LIB_OBJS := $(patsubst src/%.c,$(PROD)/%.o,$(SRC))
+VENDOR_OBJS := $(patsubst extern/%.c,$(PROD)/extern/%.o,$(VENDOR_SRC))
+TEST_LIB_OBJS := $(patsubst src/%.c,$(TEST)/%.o,$(SRC))
+VENDOR_TEST_OBJS := $(VENDOR_OBJS)
 
 .PHONY: all lib test test-msan sim trace-replay trace-replay-byz check-strip cbmc cbmc_regression fuzz eva wasm submodules \
-        judge-cli judge-vectors judge-vectors-gen goldens swarm wasm-run \
+        judge-cli judge-vectors judge-vectors-gen goldens swarm wasm-run cbmc-heavy \
         clean clean-tla tla-fast tla tla-honest tla-byz-players tla-byz-server-none tla-byz-server tla-both-byz tla-sim
 
 all: test check-strip
@@ -97,7 +108,7 @@ $(MSANB)/parley_sim: $(SIM_SRCS) $(MSAN_OBJS) | $(MSANB)
 
 test-msan: $(MSANB)/test_base $(MSANB)/test_crypto $(MSANB)/test_channel $(MSANB)/test_match $(MSANB)/test_judge $(MSANB)/parley_sim
 	@for t in $(MSANB)/test_base $(MSANB)/test_crypto $(MSANB)/test_channel $(MSANB)/test_match $(MSANB)/test_judge; do echo "== $$t"; $$t || exit 1; done
-	@echo "== $(MSANB)/parley_sim"; $(MSANB)/parley_sim --seed 1 --ticks 12 --loss 0.3 --out $(BUILD)/traces/msan.jsonl && echo "parley_sim: OK"
+	@echo "== $(MSANB)/parley_sim"; mkdir -p $(BUILD)/traces; $(MSANB)/parley_sim --seed 1 --ticks 12 --loss 0.3 --out $(BUILD)/traces/msan.jsonl && echo "parley_sim: OK"
 	@echo "test-msan: OK"
 
 
@@ -133,7 +144,7 @@ $(WASM_DIR):
 	mkdir -p $(WASM_DIR)
 
 $(WASM_DIR)/libparley.a: $(WASM_OBJS)
-	llvm-ar rcs $@ $^
+	$(LLVM_AR) rcs $@ $^
 
 $(WASM_DIR)/smoke.wasm: wasm32/smoke.c wasm32/selftest.c $(WASM_DIR)/libparley.a | $(WASM_DIR)
 	$(WASM_CC) $(WASM_FLAGS) -c -o $(WASM_DIR)/smoke.o wasm32/smoke.c
@@ -172,8 +183,6 @@ eva:
 
 
 # ---- production static library (zero instrumentation) ----
-LIB_OBJS := $(patsubst src/%.c,$(PROD)/%.o,$(SRC))
-VENDOR_OBJS := $(patsubst extern/%.c,$(PROD)/extern/%.o,$(VENDOR_SRC))
 
 $(PROD)/%.o: src/%.c $(SUBMODULES_OK) | $(PROD)
 	$(CC) $(CFLAGS_PROD) -Iinclude -Isrc -Iextern/secp256k1/include $(XKCP_INC) -c -o $@ $<
@@ -198,10 +207,8 @@ lib: $(BUILD)/libparley.a
 $(TEST):
 	mkdir -p $(TEST)
 
-TEST_LIB_OBJS := $(patsubst src/%.c,$(TEST)/%.o,$(SRC))
 
 # vendor objects are shared by tests and the production lib (built with vendor flags)
-VENDOR_TEST_OBJS := $(VENDOR_OBJS)
 
 $(TEST)/%.o: src/%.c $(wildcard src/*.h) include/parley.h $(SUBMODULES_OK) | $(TEST)
 	$(CC) $(CFLAGS_TEST) -Iinclude -Isrc -Iextern/secp256k1/include $(XKCP_INC) -c -o $@ $<
@@ -329,9 +336,11 @@ judge-vectors-gen: $(BUILD)/parley_sim
 
 # ---- DST swarm: thousands of seeds x random network/fault configurations under ASan/UBSan,
 # a sample of them replayed by TLC (scripts/swarm.py). Not a default gate (runtime).
-SWARM_RUNS ?= 2000
+SWARM_RUNS        ?= 2000
+SWARM_JOBS        ?= $(shell echo $$(( $$(nproc) - 2 > 0 ? $$(nproc) - 2 : 1 )))
+SWARM_REPLAY_EVERY ?= 50
 swarm: $(BUILD)/parley_sim
-	python3 scripts/swarm.py --runs $(SWARM_RUNS) --replay-every 50 --jobs $$(( $$(nproc) - 2 > 0 ? $$(nproc) - 2 : 1 ))
+	python3 scripts/swarm.py --runs $(SWARM_RUNS) --replay-every $(SWARM_REPLAY_EVERY) --jobs $(SWARM_JOBS) --workdir $(BUILD)/swarm
 
 # ---- netlab goldens (adversarial scenarios with an asserted Judge verdict): tests/goldens.txt,
 # one scenario per line, each run with --expect on the verdict and replayed by TLC.
@@ -367,7 +376,10 @@ $(BUILD):
 # ---- CBMC: every decoder is memory-safe for every hostile input (exact-size heap object)
 # at every boundary length); round-trip identity; untouched-on-failure. See the header of
 # sim/cbmc_harnesses.c for why lengths are concrete and objects exact-size.
-CBMC_FIXED := harness_decode_short_leaves_output harness_roundtrip_ack harness_roundtrip_input_window harness_roundtrip_checkpoint
+# the two round-trip harnesses that model the full encoders unwind the big loops: the
+# checkpoint one peaks at ~34 GB RSS, the input-window one at ~13 GB (~10 and ~19 min alone)
+CBMC_HEAVY := harness_roundtrip_checkpoint harness_roundtrip_input_window
+CBMC_FIXED := harness_decode_short_leaves_output harness_roundtrip_ack
 CBMC_HOSTILE := $(shell grep -oE '^H_[a-z]+\([0-9]+\)|H_[a-z]+\([0-9]+\)' sim/cbmc_harnesses.c | grep -oE 'H_[a-z]+\([0-9]+\)' | sed -E 's/H_([a-z]+)\(([0-9]+)\)/h_\1_\2/' | sort -u)
 # decoder loops: players <= 16+1, memzero over the largest struct; the harness fill loop gets LEN+1 (derived per harness)
 CBMC_FLAGS = --pointer-check --bounds-check --unwind 20 --unwindset bytes_eq.0:1100,hostile.0:142,harness_decode_short_leaves_output.0:70,harness_decode_short_leaves_output.1:70,parley_memzero.0:1024,parley_decode_session_open.0:20,parley_decode_checkpoint.0:20,parley_decode_checkpoint.1:20,parley_decode_stall.0:20,parley_encode_session_open_body.0:20,parley_encode_checkpoint_body.0:20,parley_encode_checkpoint_body.1:20
@@ -386,11 +398,19 @@ $(BUILD)/cbmc_one.sh: | $(BUILD)
 	printf '#!/bin/sh\nh=$$1; extra=""; case $$h in h_*_[0-9]*) len=$${h##*_}; extra="--unwindset hostile.0:$$((len+1))";; esac;\nout=$$(cbmc $(BUILD)/cbmc_model.goto --function $$h $(CBMC_FLAGS) $$extra 2>&1);\nif echo "$$out" | grep -q "VERIFICATION SUCCESSFUL"; then echo "ok $$h"; else echo "FAILED $$h"; echo "$$out" | grep -E "FAILURE" | head -n 3; fi\n' > $@
 	chmod +x $@
 
+# cbmc: the 84 light harnesses (decoders under hostile inputs, short-input leaves output,
+# ack round-trip); seconds each. cbmc-heavy: the two big round-trips, needs ~34 GB RAM.
 cbmc: $(BUILD)/cbmc_model.goto $(BUILD)/cbmc_one.sh
-	@printf '%s\n' $(CBMC_FIXED) $(CBMC_HOSTILE) | xargs -P $(shell nproc) -n 1 $(BUILD)/cbmc_one.sh > $(BUILD)/cbmc.log 2>&1; \
+	@printf '%s\n' $(CBMC_FIXED) $(CBMC_HOSTILE) | xargs -P $(CBMC_JOBS) -n 1 $(BUILD)/cbmc_one.sh > $(BUILD)/cbmc.log 2>&1; \
 	grep -E '^FAILED' -A3 $(BUILD)/cbmc.log; \
 	echo "cbmc: $$(grep -c '^ok' $(BUILD)/cbmc.log) ok, $$(grep -c '^FAILED' $(BUILD)/cbmc.log) failed"; \
 	! grep -q '^FAILED' $(BUILD)/cbmc.log
+
+cbmc-heavy: $(BUILD)/cbmc_model.goto $(BUILD)/cbmc_one.sh
+	@printf '%s\n' $(CBMC_HEAVY) | xargs -P $(CBMC_JOBS) -n 1 $(BUILD)/cbmc_one.sh > $(BUILD)/cbmc-heavy.log 2>&1; \
+	grep -E '^FAILED' -A3 $(BUILD)/cbmc-heavy.log; \
+	echo "cbmc-heavy: $$(grep -c '^ok' $(BUILD)/cbmc-heavy.log) ok, $$(grep -c '^FAILED' $(BUILD)/cbmc-heavy.log) failed"; \
+	! grep -q '^FAILED' $(BUILD)/cbmc-heavy.log
 
 $(BUILD)/cbmc_buggy_model.goto: sim/regression/codec_oob_read.c $(BUILD)/cbmc_harnesses.goto | $(BUILD)
 	goto-cc -std=c99 -O1 -Iinclude -Isrc -Iextern/secp256k1/include -o $(BUILD)/regression_oob.goto $<

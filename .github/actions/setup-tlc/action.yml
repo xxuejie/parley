@@ -1,0 +1,31 @@
+# TLC 2.19 as the `tlc` command the Makefile expects: TLA+ tools v1.8.0's tla2tools.jar
+# (the version the spec was verified with) behind a wrapper that fixes the JVM heap.
+name: Setup TLC 2.19
+description: Java 21 + a `tlc` wrapper around tla2tools.jar from TLA+ tools v1.8.0
+inputs:
+  heap:
+    description: JVM max heap for the wrapper (e.g. 6g, 10g)
+    required: false
+    default: 6g
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '21'
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TLC_HEAP: ${{ inputs.heap }}
+      run: |
+        set -e
+        mkdir -p "$HOME/.local/share/tla" "$HOME/.local/bin"
+        gh release download v1.8.0 -R tlaplus/tlaplus -p tla2tools.jar -D "$HOME/.local/share/tla"
+        printf '#!/usr/bin/env bash\nexec java -Xmx%s -XX:+UseParallelGC -cp "%s/.local/share/tla/tla2tools.jar" tlc2.TLC "$@"\n' "$TLC_HEAP" "$HOME" > "$HOME/.local/bin/tlc"
+        chmod +x "$HOME/.local/bin/tlc"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        # `tlc -h` prints usage and exits 1 (no version banner): prove the jar is the TLA+ tools and the JDK runs
+        unzip -l "$HOME/.local/share/tla/tla2tools.jar" tlc2/TLC.class | grep -q 'tlc2/TLC.class'
+        java -version 2>&1 | head -n 1
+        tlc -h 2>&1 | head -n 1 || true

@@ -5,6 +5,8 @@ state machine** that makes player inputs unforgeable, server receipts binding, a
 settlement verifiable by an offline Judge — with zero blocking round-trips on the 60 Hz
 hot path and zero signatures inside the zkVM.
 
+[![CI](https://github.com/xxuejie/parley/actions/workflows/ci.yml/badge.svg)](https://github.com/xxuejie/parley/actions/workflows/ci.yml)
+
 Design: **`spec/ParleyChannel.tla` is the design document** — the TLA+ module and its comments (start at `spec/README.md`).
 
 ## Layout
@@ -57,13 +59,19 @@ make swarm         # the DST swarm: thousands of random seeds x network/fault co
 make judge-cli    # build tools/parley_judge_cli: the offline Judge over an evidence-bundle file
 make judge-vectors    # the standalone Judge reproduces tests/judge_vectors/*.case.expected (TLC-verified verdicts)
 make judge-vectors-gen  # regenerate those bundles + verdicts from the DST (their seeds replay in trace-replay-byz)
-make cbmc         # 86 bounded-model-checking harnesses on the codecs (~22 min, parallel)
+make cbmc         # 84 bounded-model-checking harnesses on the codecs: hostile inputs, short-input leaves output,
+                   # ack round-trip (seconds each, parallel)
+make cbmc-heavy   # the checkpoint and input-window round-trip harnesses (~10 and ~19 min; ~34 GB RAM,
+                   # local only: too big for a standard CI runner)
 make fuzz         # libFuzzer + ASan/UBSan on every decoder (60 s default)
 make wasm         # wasm32-freestanding library: build/wasm32/libparley.a + link smoke (~10 s)
 make wasm-run     # runs the module in Node's WebAssembly engine: Keccak-256 KATs, secp256k1 sign/verify,
                    # a 2-player match loopback to the first checkpoint ack (wasm32/selftest.c)
 make eva          # Frama-C EVA over the whole core (report, ~7 min; needs the opam switch)
 ```
+
+Every gate above runs in GitHub Actions on every pull request and push (`.github/workflows/ci.yml`);
+the exhaustive 5-config TLC suite, the EVA report and the 10k swarm run on `main`, nightly and on demand.
 
 Requirements: `clang` or `gcc`, `make`; for TLA+: Java 21 and TLC 2.19 (`tla2tools.jar` from the
 TLA+ releases — `make TLC="java -jar /path/to/tla2tools.jar" ...` or put a `tlc` wrapper on

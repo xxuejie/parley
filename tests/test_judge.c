@@ -186,12 +186,12 @@ static void honest_match(world_t *w) {
 /* a case from the world: honest submission unless overridden */
 static void build_case(world_t *w, const uint8_t *claimed_log, uint32_t claimed_end) {
   const parley_channel_t *clis[N] = {w->cli[0].ch, w->cli[1].ch};
-  static const uint8_t byz[N] = {0u, 0u}, connected[N] = {1u, 1u}; /* nobody is Byzantine */
+  static uint8_t byz[N] = {0u, 0u}, connected[N] = {1u, 1u}; /* nobody is Byzantine */
   sim_case_inputs_t in;
   memset(&in, 0, sizeof(in));
   in.srv = w->srv.ch; in.cli = clis; in.byz_players = byz; in.connected = connected;
   in.inbox = w->inbox; in.claimed_log = claimed_log; in.claimed_end = claimed_end;
-  in.witness = w->witness; in.excused = w->excused;
+  in.witness = SIM_CONST_BITMAPS(w->witness); in.excused = SIM_CONST_BITMAPS(w->excused);
   sim_case_build(w->cs, &in);
 }
 

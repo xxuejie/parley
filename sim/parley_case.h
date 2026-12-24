@@ -25,6 +25,11 @@ typedef struct {
   uint32_t claimed_end;               /* 0 = the server's end_tick */
 } sim_case_inputs_t;
 
+/* C99 has no implicit `uint8_t (*)[SIM_BITMAP_BYTES]` -> `const uint8_t (*)[SIM_BITMAP_BYTES]`
+ * (pointer-to-array qualifiers; C23 added it, clang accepts it silently, gcc -pedantic does
+ * not): add the qualifier explicitly at the call sites */
+#define SIM_CONST_BITMAPS(p) ((const uint8_t (*)[SIM_BITMAP_BYTES])(p))
+
 typedef struct {
   parley_judge_case_t c;
   parley_judge_player_evidence_t pl[SIM_MAX_PLAYERS];
