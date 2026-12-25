@@ -47,17 +47,18 @@ make test         # unit, match and Judge tests + crypto vectors, ASan/UBSan, in
 make test-msan    # the same tests + a DST run under MemorySanitizer (everything rebuilt from source)
 make check-strip  # proves production object code is byte-identical with/without the gates
 make tla-fast     # TLC exhaustive, Honest + ByzServerNone + ByzPlayers (~15 min)
-make tla          # TLC exhaustive, all 5 configs (~50 min; BothByz alone ~35 min; big disk for metadir)
+make tla          # TLC exhaustive, all 6 configs (~60 min; BothByz alone ~35 min; big disk for metadir)
 make tla-sim      # scaled multi-fault simulation
 make sim          # build the DST harness (parley_sim)
 make trace-replay      # C DST traces replayed against the spec by TLC (6 honest seeds)
-make trace-replay-byz  # every Byzantine fault hook (forced and random) and the witness, replayed (25 runs)
-make goldens       # 19 netlab scenarios (loss, delay, blackout bursts, every fault) with an asserted Judge
+make trace-replay-byz  # every Byzantine fault hook (forced and random) and the witness, replayed (26 runs)
+make goldens       # 20 netlab scenarios (loss, delay, blackout bursts, every fault) with an asserted Judge
                    # verdict, each trace replayed by TLC; the list is tests/goldens.txt
 make swarm         # the DST swarm: thousands of random seeds x network/fault configurations under
                    # ASan/UBSan, every run must end in a Judge step, a sample replayed by TLC (~15 min for 2000)
 make judge-cli    # build tools/parley_judge_cli: the offline Judge over an evidence-bundle file
-make judge-vectors    # the standalone Judge reproduces tests/judge_vectors/*.case.expected (TLC-verified verdicts)
+make judge-vectors    # the standalone Judge reproduces tests/judge_vectors/*.case.expected (TLC-verified verdicts;
+                       # a rejected Byzantine candidate and the accepted one are both vectors)
 make judge-vectors-gen  # regenerate those bundles + verdicts from the DST (their seeds replay in trace-replay-byz)
 make cbmc         # 84 bounded-model-checking harnesses on the codecs: hostile inputs, short-input leaves output,
                    # ack round-trip (seconds each, parallel)
@@ -71,7 +72,7 @@ make eva          # Frama-C EVA over the whole core (report, ~7 min; needs the o
 ```
 
 Every gate above runs in GitHub Actions on every pull request and push (`.github/workflows/ci.yml`);
-the exhaustive 5-config TLC suite, the EVA report and the 10k swarm run on `main`, nightly and on demand.
+the exhaustive 6-config TLC suite, the EVA report and the 10k swarm run on `main`, nightly and on demand.
 
 Requirements: `clang` or `gcc`, `make`; for TLA+: Java 21 and TLC 2.19 (`tla2tools.jar` from the
 TLA+ releases — `make TLC="java -jar /path/to/tla2tools.jar" ...` or put a `tlc` wrapper on

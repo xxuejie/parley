@@ -502,6 +502,7 @@ static uint8_t g_byz_players[SIM_MAX_PLAYERS];   /* 1 = Byzantine */
 static uint8_t g_byz_server;
 static uint32_t g_max_server_ops, g_max_player_ops;
 static double g_byz_p;
+static double g_server_p = 1.0;         /* --server-p P: a forced server hook fires with probability P per opportunity */
 
 static int is_honest(uint8_t p) { return (p < SIM_MAX_PLAYERS) && !g_byz_players[p]; }
 
@@ -670,7 +671,8 @@ static int hook_named(const char *name, const char *want) { return (want != NULL
 static void server_hook(sim_world_t *w) {
   if (!g_byz_server || (w->byz_ops >= g_max_server_ops)) return;
   drain_tx(w); /* a fresh checkpoint is still in the server's tx ring: stage it into net/queue */
-  if (g_force_hook != NULL) { /* forced: every tick until it applies, ignoring the per-tick coin */
+  if (g_force_hook != NULL) { /* forced: every opportunity (each with probability --server-p) until it applies */
+    if ((g_server_p < 1.0) && !sim_flip(w, g_server_p)) return; /* no RNG draw at the default: seeded runs stay byte-identical */
     int (*fh[6])(sim_world_t *) = {hk_forge, hk_retro_drop, hk_equivocate, hk_withhold_ckpt, hk_live_censor, hk_stall_forever};
     const char *fn[6] = {"byz_server_forge", "byz_server_retro_drop", "byz_server_equivocate", "byz_server_withhold_ckpt", "byz_server_live_censor", "byz_server_stall_forever"};
     for (int i = 0; i < 6; i++) {
@@ -931,6 +933,7 @@ int main(int argc, char **argv) {
     else if ((strcmp(argv[i], "--byz-no-stall") == 0) && (i + 1 < argc)) g_byz_no_stall = (uint8_t)strtoul(argv[++i], NULL, 10);
     else if ((strcmp(argv[i], "--bad-replay") == 0) && (i + 1 < argc)) g_bad_replay_slot = (uint8_t)strtoul(argv[++i], NULL, 10);
     else if ((strcmp(argv[i], "--hook-every") == 0) && (i + 1 < argc)) g_hook_every = (uint8_t)strtoul(argv[++i], NULL, 10);
+    else if ((strcmp(argv[i], "--server-p") == 0) && (i + 1 < argc)) g_server_p = strtod(argv[++i], NULL);
     else if ((strcmp(argv[i], "--case-out") == 0) && (i + 1 < argc)) g_case_out = argv[++i];
     else if ((strcmp(argv[i], "--byz-players") == 0) && (i + 1 < argc)) {
       memset(g_byz_players, 0, sizeof(g_byz_players));
@@ -944,7 +947,7 @@ int main(int argc, char **argv) {
     else if ((strcmp(argv[i], "--max-player-ops") == 0) && (i + 1 < argc)) g_max_player_ops = (uint32_t)strtoul(argv[++i], NULL, 10);
     else if ((strcmp(argv[i], "--out") == 0) && (i + 1 < argc)) out = argv[++i];
     else {
-      fprintf(stderr, "usage: parley_sim [--seed N] [--ticks T] [--loss P] [--snap-every S] [--byz-server 0|1] [--byz-players p1,p2] [--byz-p P] [--max-server-ops N] [--max-player-ops N] [--hook byz_server_*] [--p-hook byz_player_*] [--witness 0|1] [--hook-every 0|1] [--case-out FILE] [--delay-ack N] [--snap-loss P] [--burst P] [--byz-no-stall 0|1] [--bad-replay SLOT] [--expect STATE] --out trace.jsonl\n");
+      fprintf(stderr, "usage: parley_sim [--seed N] [--ticks T] [--loss P] [--snap-every S] [--byz-server 0|1] [--byz-players p1,p2] [--byz-p P] [--max-server-ops N] [--max-player-ops N] [--hook byz_server_*] [--p-hook byz_player_*] [--witness 0|1] [--hook-every 0|1] [--server-p P] [--case-out FILE] [--delay-ack N] [--snap-loss P] [--burst P] [--byz-no-stall 0|1] [--bad-replay SLOT] [--expect STATE] --out trace.jsonl\n");
       return 2;
     }
   }

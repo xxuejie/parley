@@ -681,6 +681,97 @@ static void test_witness_slash(void) {
   world_free(w); free(sv.cand); world_free(w2); free(s2.cand); world_free(w3); free(s3.cand); world_free(w4); free(s4.cand);
 }
 
+/* WitnessCensorship (Gap 1): witnessed, unexcused inputs censored past the threshold slash the
+ * server even when the player was never forfeited: drop p0's window for tick 2 and the one for
+ * tick 5 (only the window sent FOR a tick is in time for it, so each drop is exactly one MISSING
+ * tick: no two consecutive, D = 2 never fires), with the witness having seen both on time. */
+static void tick_round_drop_p0_windows(world_t *w, uint32_t t, int drop) {
+  uint8_t cmd[8];
+  for (uint8_t i = 0u; i < N; i++) {
+    for (uint8_t j = 0u; j < 8u; j++) cmd[j] = (uint8_t)(i * 100u + t * 10u + j);
+    const int prc = parley_channel_push_input(w->cli[i].ch, cmd, 8u);
+    if (prc != PARLEY_OK) { fprintf(stderr, "push_input p%u t=%u rc=%d\n", i, t, prc); assert(0); }
+  }
+  drain_tx(w);
+  if (drop) { /* the server never sees p0's window for tick t */
+    for (size_t i = 0u; i < w->qlen;) {
+      if ((w->q[i].to == PARLEY_SERVER_SLOT) && (w->q[i].from == 0u) && (w->q[i].pkt[0] == PARLEY_MSG_INPUT_WINDOW)) {
+        memmove(&w->q[i], &w->q[i + 1u], sizeof(w->q[0]) * (w->qlen - i - 1u)); w->qlen--;
+      } else i++;
+    }
+  }
+  deliver(w);
+  uint8_t sh[PARLEY_DIGEST_SIZE];
+  (void)test_state_hash(NULL, t, sh);
+  assert(parley_channel_advance_tick(w->srv.ch, sh, 0) == PARLEY_OK);
+  drain_tx(w); deliver(w);
+}
+
+static void censored_match_no_forfeit(world_t *w) {
+  drain_tx(w); deliver(w); /* joins */
+  for (uint32_t t = 1u; t <= MAXT; t++) tick_round_drop_p0_windows(w, t, (t == 2u) || (t == 5u));
+  drain_tx(w); deliver(w);
+  parley_channel_view_t v;
+  parley_channel_inspect(w->srv.ch, &v);
+  assert(v.match_over == 1u && !v.players[0].forfeited && !v.players[1].forfeited);
+  assert(parley_log_state(w->srv.ch, &w->srv.ch->canon_log, 0u, 2u) == PARLEY_LOG_MISSING);
+  assert(parley_log_state(w->srv.ch, &w->srv.ch->canon_log, 0u, 3u) == PARLEY_LOG_PRESENT);
+  assert(parley_log_state(w->srv.ch, &w->srv.ch->canon_log, 0u, 5u) == PARLEY_LOG_MISSING);
+  assert(parley_log_state(w->srv.ch, &w->srv.ch->canon_log, 0u, 6u) == PARLEY_LOG_PRESENT);
+}
+
+static void test_witness_censorship_without_forfeit(void) {
+  parley_judge_result_t r;
+  world_t *w = world_init_dw(2u, 1);
+  censored_match_no_forfeit(w);
+  parley_bitmap_set(w->witness[0], 2u); parley_bitmap_set(w->witness[0], 5u); /* both on time, none excused */
+  assert(settle(w, NULL, 0u, &r) == PARLEY_OK && r.reject == PARLEY_JUDGE_REJ_NONE);
+  assert(r.state == PARLEY_JUDGE_VOID_SERVER_FAULT && r.server_slashed);
+  /* one witnessed censored tick is below M = 2: settles, no slash */
+  world_t *w1 = world_init_dw(2u, 1);
+  censored_match_no_forfeit(w1);
+  parley_bitmap_set(w1->witness[0], 5u);
+  assert(settle(w1, NULL, 0u, &r) == PARLEY_OK && r.reject == PARLEY_JUDGE_REJ_NONE);
+  assert(r.state != PARLEY_JUDGE_VOID_SERVER_FAULT && !r.server_slashed);
+  /* the censor has an equivocation on record for p0: conflicting windows are legitimately
+   * MISSING, so the witness count does not apply */
+  world_t *w2 = world_init_dw(2u, 1);
+  censored_match_no_forfeit(w2);
+  parley_bitmap_set(w2->witness[0], 2u); parley_bitmap_set(w2->witness[0], 5u);
+  {
+    parley_input_window_t iw;
+    memset(&iw, 0, sizeof(iw));
+    memcpy(iw.session_id, w2->g.session_id, 32u);
+    iw.slot = 0u; iw.base_tick = 1u; iw.count = 1u; iw.payload_len = 8u;
+    memset(iw.payload, 0x5Au, 8u);
+    uint8_t b[64], m[256], s[PARLEY_SIG_SIZE], dg[32];
+    parley_keccak256_ctx_t cx; parley_hash32_t h;
+    const size_t bn = parley_encode_input_window_body(&iw, b, sizeof(b));
+    parley_keccak256_init(&cx); parley_keccak256_update(&cx, PARLEY_DOMAIN, PARLEY_DOMAIN_LEN);
+    parley_keccak256_update(&cx, "INWIN", 5u); parley_keccak256_update(&cx, b, bn); parley_keccak256_final(&cx, &h);
+    memcpy(dg, h.b, 32u);
+    assert(parley_sign(s, w2->csec[0], dg) == 0);
+    const size_t mn = parley_encode_input_window(&iw, s, m, sizeof(m));
+    static uint8_t w1b[1u + 256], w2b[1u + 256];
+    w1b[0] = (uint8_t)PARLEY_MSG_INPUT_WINDOW; memcpy(w1b + 1u, m, mn);
+    iw.payload[0] ^= 1u;
+    const size_t bn2 = parley_encode_input_window_body(&iw, b, sizeof(b));
+    parley_keccak256_init(&cx); parley_keccak256_update(&cx, PARLEY_DOMAIN, PARLEY_DOMAIN_LEN);
+    parley_keccak256_update(&cx, "INWIN", 5u); parley_keccak256_update(&cx, b, bn2); parley_keccak256_final(&cx, &h);
+    memcpy(dg, h.b, 32u);
+    assert(parley_sign(s, w2->csec[0], dg) == 0);
+    const size_t mn2 = parley_encode_input_window(&iw, s, m, sizeof(m));
+    w2b[0] = (uint8_t)PARLEY_MSG_INPUT_WINDOW; memcpy(w2b + 1u, m, mn2);
+    build_case(w2, NULL, 0u); /* settle() would rebuild the case and drop the pair: settle directly */
+    w2->cs->pl[0].equiv_w1 = w1b; w2->cs->pl[0].equiv_len1 = 1u + mn;
+    w2->cs->pl[0].equiv_w2 = w2b; w2->cs->pl[0].equiv_len2 = 1u + mn2;
+    memset(&r, 0, sizeof(r)); r.settled_log = w2->settled; r.log_stride = w2->srv.ch->canon_log.stride;
+    assert(parley_judge_settle(w2->judge, &w2->cs->c, &r) == PARLEY_OK && r.reject == PARLEY_JUDGE_REJ_NONE);
+    assert(r.state != PARLEY_JUDGE_VOID_SERVER_FAULT && !r.server_slashed);
+  }
+  world_free(w); world_free(w1); world_free(w2);
+}
+
 static void test_timeout_void(void) {
   world_t *w = world_init();
   parley_judge_result_t r;
@@ -729,6 +820,8 @@ int main(void) {
   test_heartbeat_disputed();
   printf("  heartbeat in window -> DISPUTED: OK\n");
   test_witness_slash();
+  test_witness_censorship_without_forfeit();
+  printf("  witnessed censorship without forfeit -> SLASH; below M / equivocated -> stands: OK\n");
   printf("  witness: unexcused witnessed MISSING -> SLASH, excused -> stands: OK\n");
   test_timeout_void();
   printf("  JudgeTimeoutVoid + terminal: OK\n");

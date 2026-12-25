@@ -318,6 +318,15 @@ ExcessWitnessDrops(p, log) ==
       /\ log[p][t] = "MISSING"
       /\ t \notin excused_ticks[p]}) >= M
 
+\* Witness censorship (J7): a player whose witnessed, on-time, unexcused inputs settle as
+\* MISSING past the threshold is the server's fault whether or not that player was ever
+\* forfeited: censoring D-1 ticks, letting one through and repeating must not escape the
+\* slash just because it never reaches a forfeit. A player with an equivocation on record
+\* is excluded: its conflicting windows are legitimately rejected as MISSING.
+WitnessCensorship(log) ==
+  \E p \in Players : /\ ~equiv_proven[p]
+                       /\ ExcessWitnessDrops(p, log)
+
 \* Tail windows submitted by server: windows covering at least one PRESENT tick in (K*kl, end]
 \* and agreeing with every PRESENT tick of log[p]
 TailWindows(p, kl, log) ==
@@ -1386,8 +1395,8 @@ PrematureForfeit(p, claimed_end) ==
 \*           published for the chunk p waited on, or only after p had challenged
 \*  DISPUTED p answered through the inbox or posted a heartbeat in the window: void, no slash
 \* In a stall the verdict hinges on the inbox record for the chunk kd = kl+1: stall
-\* published? before any challenge? inbox ack? Only ticks excused by a proper stall are
-\* left out of the witness count.
+\* published? before any challenge? inbox ack? Witnessed-but-MISSING ticks are judged
+\* separately (WitnessCensorship, for every player, forfeited or not).
 ForfeitVerdict(p, claimed_log, claimed_end, kl_map) ==
   IF ~forfeited[p] THEN "OK"
   ELSE IF equiv_proven[p] THEN "OK"
@@ -1395,22 +1404,17 @@ ForfeitVerdict(p, claimed_log, claimed_end, kl_map) ==
   ELSE LET kl == kl_map[p]
            inStall == claimed_end > TAllow(kl)
        IN IF ~inStall
-          THEN IF ExcessWitnessDrops(p, claimed_log) THEN "SLASH"
-               ELSE IF StallPub # "NONE" /\ HasHeartbeatInWindow(p, claimed_end) THEN "DISPUTED"
+          THEN IF StallPub # "NONE" /\ HasHeartbeatInWindow(p, claimed_end) THEN "DISPUTED"
                ELSE "OK"
           ELSE \* Forfeit inside ACK_STALLED
                IF StallPub = "NONE"
-               THEN IF ExcessWitnessDrops(p, claimed_log) THEN "SLASH"
-                    ELSE IF protested[p] THEN "DISPUTED"
+               THEN IF protested[p] THEN "DISPUTED"
                     ELSE "OK"
                ELSE \* StallPub \in {"INBOX", "WITNESS"}
                     LET kd == kl + 1
                     IN IF ~HasStallInInbox(p, kd) THEN "SLASH"
                        ELSE IF inbox_order[p] = "CHALLENGE_FIRST" THEN "SLASH"
                        ELSE IF HasInboxAck(p, kd) THEN "DISPUTED"
-                       \* Stall properly published before challenge and no inbox ack:
-                       \* witnessed ticks > TAllow(kl) are excused (J8); pre-stall ticks still checked
-                       ELSE IF ExcessWitnessDrops(p, claimed_log) THEN "SLASH"
                        ELSE "OK"
 
 \* Candidate logs a server may submit: an honest server submits its canon_log; a Byzantine
@@ -1428,8 +1432,9 @@ CandidateLogs(claimed_end) ==
 \* JudgeSettle: enabled once the match is over while the server is still around, after every
 \* connected honest player has processed the checkpoints and stalls delivered to it. A fraud
 \* proof voids the match with the server slashed; otherwise the tail rules must hold for the
-\* submitted log; then the forfeit verdicts decide (any SLASH -> VOID_SERVER_FAULT, else any
-\* DISPUTED -> VOID_DISPUTED) and only if all stand does the log settle, by the J9 path.
+\* submitted log; then the forfeit verdicts and the witness rule decide (any SLASH, or
+\* witnessed inputs censored past the threshold -> VOID_SERVER_FAULT, else any DISPUTED ->
+\* VOID_DISPUTED) and only if all stand does the log settle, by the J9 path.
 \* judged_k_last records the kl each verdict was based on.
 JudgeSettle ==
   /\ judge_state = "OPEN"
@@ -1461,7 +1466,7 @@ JudgeSettle ==
                   /\ TailValid(claimed_log, claimed_end, kl_map, ack_sub, tail_sub)
                   /\ SuffixMonotonic(claimed_log, claimed_end, kl_map, ack_sub, tail_sub)
                   /\ LET verdicts == [p \in Players |-> ForfeitVerdict(p, claimed_log, claimed_end, kl_map)]
-                     IN IF \E p \in Players : verdicts[p] = "SLASH"
+                     IN IF (\E p \in Players : verdicts[p] = "SLASH") \/ WitnessCensorship(claimed_log)
                         THEN /\ judge_state'     = "VOID_SERVER_FAULT"
                              /\ server_slashed'  = TRUE
                              /\ settled'         = EmptyLog
@@ -1597,6 +1602,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 \* A settled outcome (as opposed to OPEN or a void).
 Settled ==
   judge_state \in {"SETTLED_OPTIMISTIC", "SETTLED_ZK_COOP", "SETTLED_UNILATERAL"}
+Resolved == judge_state # "OPEN"   \* any verdict, including the voids
 
 \* 1. No forged command ever settles for an honest player: whatever settles as PRESENT
 \* for p is exactly what p signed.
@@ -1648,9 +1654,18 @@ NoMaliciousStallForfeit ==
 NoFalseServerSlash ==
   ~ByzServer => ~server_slashed
 
-\* 8. Liveness (checked in Honest.cfg only): with everyone honest and fair, every match
+\* 8. Witnessed censorship never settles: a settled outcome never leaves a player's
+\* witnessed, unexcused inputs MISSING past the threshold (that is the server's fault, forfeit
+\* or not, and voids the match with a slash; a slashed or disputed match settles nothing).
+\* Stated over the log that settles, not the server's internal canon_log: a Byzantine server
+\* may submit a repaired candidate, and only what settles counts.
+NoUnpunishedWitnessCensorship ==
+  Settled =>
+    \A p \in Players :
+      ~equiv_proven[p] => ~ExcessWitnessDrops(p, settled)
+
+\* 9. Liveness (checked in Honest.cfg only): with everyone honest and fair, every match
 \* eventually resolves.
-Resolved == judge_state # "OPEN"
 HonestLiveness == <> Resolved
 
 \* Player symmetry set for TLC's symmetry reduction (SYMMETRY SymPlayers); unused by default.

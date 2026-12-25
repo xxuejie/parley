@@ -535,8 +535,7 @@ static uint8_t pj_tail_windows(const parley_judge_t *j, const parley_judge_case_
   return n;
 }
 
-static int pj_verdict(const parley_judge_t *j, const parley_judge_case_t *c, uint8_t p, uint32_t claimed_end, uint32_t kl,
-                      const parley_judge_player_evidence_t *e);
+static int pj_verdict(const parley_judge_t *j, const parley_judge_case_t *c, uint8_t p, uint32_t claimed_end, uint32_t kl);
 static void pj_write_empty_log(const parley_judge_t *j, parley_judge_result_t *r);
 
 int parley_judge_settle(parley_judge_t *j, const parley_judge_case_t *c, parley_judge_result_t *r) {
@@ -699,9 +698,15 @@ int parley_judge_settle(parley_judge_t *j, const parley_judge_case_t *c, parley_
   /* verdicts (J7/J8) */
   int any_slash = 0, any_disputed = 0;
   for (uint8_t p = 0u; p < j->n; p++) {
-    const int v = pj_verdict(j, c, p, claimed_end, kl_map[p], &c->players[p]);
+    const int v = pj_verdict(j, c, p, claimed_end, kl_map[p]);
     if (v == 2) any_slash = 1;
     else if (v == 1) any_disputed = 1;
+  }
+  /* WitnessCensorship (spec): witnessed, on-time, unexcused inputs settling MISSING past the
+   * threshold slash the server for EVERY player without an equivocation on record, whether or
+   * not that player was forfeited (censor D-1 ticks, let one through, repeat: no forfeit). */
+  for (uint8_t p = 0u; p < j->n; p++) {
+    if (!j->pl[p].equiv_proven && pj_excess_witness_drops(j, c, p, &c->players[p])) any_slash = 1;
   }
   for (uint8_t p = 0u; p < j->n; p++) r->judged_k_last[p] = kl_map[p];
   if (any_slash || any_disputed) {
@@ -748,20 +753,17 @@ int parley_judge_settle(parley_judge_t *j, const parley_judge_case_t *c, parley_
 }
 
 /* ForfeitVerdict(p) : 0 OK, 1 DISPUTED, 2 SLASH */
-static int pj_verdict(const parley_judge_t *j, const parley_judge_case_t *c, uint8_t p, uint32_t claimed_end, uint32_t kl,
-                      const parley_judge_player_evidence_t *e) {
+static int pj_verdict(const parley_judge_t *j, const parley_judge_case_t *c, uint8_t p, uint32_t claimed_end, uint32_t kl) {
   const pj_player_t *pl = &j->pl[p];
   if (!pl->forfeited) return 0;
   if (pl->equiv_proven) return 0;
   if (pj_premature_forfeit(j, p, claimed_end)) return 2;
   const int in_stall = claimed_end > pj_t_allow(j, kl);
   if (!in_stall) {
-    if (pj_excess_witness_drops(j, c, p, e)) return 2;
     if (!j->stall_pub_none && pj_hb_in_window(j, c, p, claimed_end)) return 1;
     return 0;
   }
   if (j->stall_pub_none) {
-    if (pj_excess_witness_drops(j, c, p, e)) return 2;
     if (pl->protested) return 1;
     return 0;
   }
@@ -769,7 +771,6 @@ static int pj_verdict(const parley_judge_t *j, const parley_judge_case_t *c, uin
   if (!pl->has_stall || (pl->stall_chunk != kd)) return 2;        /* HasStallInInbox(p, kd) */
   if (pl->inbox_order == PARLEY_INBOX_CHALLENGE_FIRST) return 2;
   if (pl->has_inbox_ack && (pl->inbox_ack_chunk >= kd)) return 1;  /* HasInboxAck(p, kd) */
-  if (pj_excess_witness_drops(j, c, p, e)) return 2;
   return 0;
 }
 

@@ -247,7 +247,8 @@ trace-replay: $(BUILD)/parley_sim spec/TraceValidate.tla scripts/trace_to_tla.py
 # (under a Byzantine server a Byzantine player never freezes: see player_hook),
 # withhold_ckpt, live_censor, stall_forever; player: withhold_ack, equivocate, disconnect)
 # forced on its first opportunity, alone and in combination. Format:
-#   name:seed:ticks:loss:byz_server:byz_players:p_hook:server_hook:max_server_ops:max_player_ops
+#   name:seed:ticks:loss:byz_server:byz_players:p_hook:server_hook:max_server_ops:max_player_ops:witness:hook_every
+#   [:server_p]  (server_p: probability that a forced server hook fires per opportunity; default 1)
 BYZ_REPLAYS = \
   forge:105:12:0.0:1:p2:byz_player_equivocate:byz_server_forge:2:2:0:0 \
   retro_drop:106:12:0.2:1:p2:byz_player_equivocate:byz_server_retro_drop:3:2:0:0 \
@@ -272,25 +273,28 @@ BYZ_REPLAYS = \
   frame_all:23:12:0.1:0:p2:byz_player_withhold_ack:random:0:4:1:1 \
   censor_witness:5:12:0.0:1:none:random:byz_server_live_censor:4:0:1:1 \
   censor_witness2:14:12:0.0:1:none:random:byz_server_live_censor:4:0:1:1 \
-  zk_coop:1:12:0.3:0:none:random:random:0:0:0:0:0 \
-  disputed_heartbeat:7:12:0.5:0:none:random:random:0:0:0:0:0
+  censor_no_forfeit:59:12:0.0:1:none:random:byz_server_live_censor:8:0:1:1:0.55 \
+  zk_coop:1:12:0.3:0:none:random:random:0:0:0:0 \
+  disputed_heartbeat:7:12:0.5:0:none:random:random:0:0:0:0
 # the Judge conformance vectors (tests/judge_vectors) are generated from these scenarios; their
 # .expected files are the verdicts TLC verified here
 JUDGE_VECTORS := \
-  optimistic:1:12:0.3:0:none:random:random:0:0:1:0:0 \
-  zk_coop:1:12:0.3:0:none:random:random:0:0:0:0:0 \
-  disputed_heartbeat:7:12:0.5:0:none:random:random:0:0:0:0:0 \
-  unilateral_frame:12:12:0.25:0:p2:byz_player_withhold_ack:random:0:3:1:0:0 \
-  unilateral_withhold:111:12:0.0:0:p2:byz_player_withhold_ack:random:0:2:0:0:0 \
-  fault_forge:105:12:0.0:1:p2:byz_player_equivocate:byz_server_forge:2:2:0:0:0 \
-  fault_retro_drop:106:12:0.2:1:p2:byz_player_equivocate:byz_server_retro_drop:3:2:0:0:0 \
-  fault_censor_witness:5:12:0.0:1:none:random:byz_server_live_censor:4:0:1:1:0 \
-  timeout_void:8:8:0.0:1:none:none:byz_server_stall_forever:3:2:0:0:0
+  optimistic:1:12:0.3:0:none:random:random:0:0:1:0 \
+  zk_coop:1:12:0.3:0:none:random:random:0:0:0:0 \
+  disputed_heartbeat:7:12:0.5:0:none:random:random:0:0:0:0 \
+  unilateral_frame:12:12:0.25:0:p2:byz_player_withhold_ack:random:0:3:1:0 \
+  unilateral_withhold:111:12:0.0:0:p2:byz_player_withhold_ack:random:0:2:0:0 \
+  fault_forge:105:12:0.0:1:p2:byz_player_equivocate:byz_server_forge:2:2:0:0 \
+  fault_retro_drop:106:12:0.2:1:p2:byz_player_equivocate:byz_server_retro_drop:3:2:0:0 \
+  fault_censor_witness:5:12:0.0:1:none:random:byz_server_live_censor:4:0:1:1 \
+  fault_censor_no_forfeit:59:12:0.0:1:none:random:byz_server_live_censor:8:0:1:1:0.55 \
+  timeout_void:8:8:0.0:1:none:none:byz_server_stall_forever:3:2:0:0
 trace-replay-byz: $(BUILD)/parley_sim spec/TraceValidate.tla scripts/trace_to_tla.py
 	@mkdir -p $(TRACES); fail=0; \
 	for r in $(BYZ_REPLAYS); do \
-	  IFS=: read -r name seed ticks loss bs bp ph sh ms mp wit hev <<<"$$r"; \
+	  IFS=: read -r name seed ticks loss bs bp ph sh ms mp wit hev sp <<<"$$r"; \
 	  args="--seed $$seed --ticks $$ticks --loss $$loss --byz-server $$bs --max-server-ops $$ms --max-player-ops $$mp --witness $$wit --hook-every $$hev"; \
+	  [ -z "$$sp" ] || args="$$args --server-p $$sp"; \
 	  [ "$$bp" = none ] || args="$$args --byz-players $$bp"; \
 	  [ "$$ph" = random ] || args="$$args --p-hook $$ph"; \
 	  [ "$$sh" = random ] || args="$$args --hook $$sh"; \
@@ -324,8 +328,9 @@ judge-cli: $(BUILD)/parley_judge_cli
 # `make trace-replay-byz` is what verifies their .expected files)
 judge-vectors-gen: $(BUILD)/parley_sim
 	@mkdir -p tests/judge_vectors; for r in $(JUDGE_VECTORS); do \
-	  IFS=: read -r name seed ticks loss bs bp ph sh ms mp wit hev _ <<<"$$r"; \
+	  IFS=: read -r name seed ticks loss bs bp ph sh ms mp wit hev sp <<<"$$r"; \
 	  args="--seed $$seed --ticks $$ticks --loss $$loss --byz-server $$bs --max-server-ops $$ms --max-player-ops $$mp --witness $$wit --hook-every $$hev"; \
+	  [ -z "$$sp" ] || args="$$args --server-p $$sp"; \
 	  [ "$$bp" = none ] || args="$$args --byz-players $$bp"; \
 	  [ "$$ph" = random ] || args="$$args --p-hook $$ph"; \
 	  [ "$$sh" = random ] || args="$$args --hook $$sh"; \
@@ -357,8 +362,8 @@ goldens: $(BUILD)/parley_sim spec/TraceValidate.tla scripts/trace_to_tla.py test
 	done; echo "$$(grep -vc '^[[:space:]]*#' tests/goldens.txt) goldens, $$(if [ -s $(TRACES)/goldens.failed ]; then echo "FAILURES: $$(tr '\n' ' ' < $(TRACES)/goldens.failed)"; exit 1; else echo all green; fi)"
 
 judge-vectors: $(BUILD)/parley_judge_cli
-	@fail=0; for c in tests/judge_vectors/*.case; do \
-	  printf "== %-40s " "$$c"; \
+	@fail=0; for c in tests/judge_vectors/*.case tests/judge_vectors/*.case.settled; do \
+	  [ -f "$$c" ] || continue; printf "== %-40s " "$$c"; \
 	  if $(BUILD)/parley_judge_cli "$$c" 2>$(BUILD)/jv.err | diff -u "$$c.expected" - > $(BUILD)/jv.diff; then echo "OK ($$(head -n 1 $$c.expected))"; \
 	  else echo "MISMATCH (see $(BUILD)/jv.diff; $$(cat $(BUILD)/jv.err))"; fail=1; fi; \
 	done; exit $$fail
@@ -441,7 +446,7 @@ clean: clean-tla
 tla-fast: tla-honest tla-byz-server-none tla-byz-players
 
 # Full exhaustive BFS suite across all 5 configs
-tla: tla-honest tla-byz-server-none tla-byz-players tla-byz-server tla-both-byz
+tla: tla-honest tla-byz-server-none tla-byz-players tla-byz-server tla-byz-server-witness tla-both-byz
 
 tla-honest:
 	$(TLC) $(TLA_FLAGS) -metadir .tlc-metadir/honest -config spec/Honest.cfg $(TLA_SPEC)
@@ -454,6 +459,11 @@ tla-byz-players:
 
 tla-byz-server:
 	$(TLC) $(TLA_FLAGS) -metadir .tlc-metadir/byz-server -config spec/ByzServer.cfg $(TLA_SPEC)
+
+# Byzantine server against witnessed players (StallPub = WITNESS): the witness rule, including
+# NoUnpunishedWitnessCensorship for a player that was never forfeited.
+tla-byz-server-witness:
+	$(TLC) $(TLA_FLAGS) -metadir .tlc-metadir/byz-server-witness -config spec/ByzServerWitness.cfg $(TLA_SPEC)
 
 tla-both-byz:
 	$(TLC) $(TLA_FLAGS) -metadir .tlc-metadir/both-byz -config spec/BothByz.cfg $(TLA_SPEC)

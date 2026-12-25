@@ -33,13 +33,14 @@ explains what its actions are for and what must hold against them:
 | `ByzServerNone.cfg` | Byzantine server, lossy, no stall publication | `make tla-fast` |
 | `ByzPlayers.cfg` | honest server vs. a Byzantine player (equivocation, ack withholding, disconnect, witness framing) | `make tla-fast` |
 | `ByzServer.cfg` | Byzantine server with inbox stall publication (forge, retro-drop, equivocate, withhold, censor, crash) | `make tla` |
+| `ByzServerWitness.cfg` | Byzantine server against witnessed players (every input mirrored to the witness): witnessed censorship must slash, forfeit or not | `make tla` |
 | `BothByz.cfg` | Byzantine server and player together (the heaviest, ~35 min) | `make tla` |
 | `Scale6Sim.cfg` | a larger model sampled by random simulation | `make tla-sim` |
 
-All five exhaustive configs check the same invariants in every reachable state
+All six exhaustive configs check the same invariants in every reachable state
 (`NoForgedInputSettled`, `NoRetroactiveDropSettled`, `NoUnpunishedEquivocation`,
 `BoundedUnilateralTail`, `SuffixMonotonicityEnforced`, `NoMaliciousStallForfeit`,
-`NoFalseServerSlash`). Each `.cfg` has a comment header describing its model.
+`NoFalseServerSlash`, `NoUnpunishedWitnessCensorship`). Each `.cfg` has a comment header describing its model.
 
 ## The C↔spec bridge
 
@@ -49,7 +50,7 @@ landing exactly on the next recorded state, so TLC proves that every C behaviour
 simulation finds is a spec behaviour with all invariants holding
 (`make trace-replay`, `make trace-replay-byz`). The simulation host also models time
 (per-packet delay, loss, blackout bursts) and every Byzantine party; `make goldens`
-asserts a Judge verdict for each of 19 scripted scenarios and replays them, and
+asserts a Judge verdict for each of 20 scripted scenarios and replays them, and
 `make swarm` replays a sample of thousands of randomized runs (fault hooks, seeds and
 network profiles drawn at random), which is how the remaining host/abstraction gaps
 were found — every one of them a place where the harness or the C diverged from the spec

@@ -16,6 +16,7 @@ straddle                  SETTLED_UNILATERAL    --seed 3 --ticks 12 --loss 0.25 
 player_equivocation       SETTLED_OPTIMISTIC    --seed 3 --ticks 12 --loss 0.25 --byz-players p2 --p-hook byz_player_equivocate --max-player-ops 1
 server_stall              VOID_TIMEOUT          --seed 8 --ticks 8 --loss 0.0 --byz-server 1 --hook byz_server_stall_forever --max-server-ops 3
 censorship_witness        VOID_SERVER_FAULT     --seed 5 --ticks 12 --loss 0.0 --witness 1 --byz-server 1 --hook byz_server_live_censor --hook-every 1 --max-server-ops 4
+censorship_no_forfeit     VOID_SERVER_FAULT     --seed 59 --ticks 12 --loss 0.0 --witness 1 --byz-server 1 --hook byz_server_live_censor --hook-every 1 --server-p 0.55 --max-server-ops 8
 ckpt_withholding          VOID_SERVER_FAULT     --seed 101 --ticks 12 --loss 0.0 --byz-server 1 --hook byz_server_withhold_ckpt --byz-no-stall 1 --max-server-ops 1
 legitimate_stall          SETTLED_OPTIMISTIC    --seed 1 --ticks 12 --loss 0.0 --delay-ack 1
 legitimate_stall_long     SETTLED_OPTIMISTIC    --seed 3 --ticks 12 --loss 0.0 --delay-ack 2

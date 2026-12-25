@@ -6,7 +6,7 @@
 #     TLC trace replay (31 runs) + 19 goldens           exhaustive TLC: tla-fast + tla-sim
 #     DST swarm (1500 runs, 30 replays)                 CBMC (84 light harnesses + regression)
 #   pushes to main, nightly (03:17 UTC) and manual runs additionally:
-#     exhaustive TLC on all 5 configs (BothByz alone is 1-2 h on 4 cores)
+#     exhaustive TLC on all 6 configs (BothByz alone is 1-2 h on 4 cores)
 #     Frama-C EVA report (opam-built, cached)           10k-run swarm (400 replays)
 #
 # CBMC's two full round-trip harnesses (make cbmc-heavy) need ~34 GB RAM, more than a standard
@@ -117,7 +117,7 @@ jobs:
       - run: make tla-fast tla-sim
 
   tla-full:
-    name: exhaustive TLC, all 5 configs (incl. BothByz)
+    name: exhaustive TLC, all 6 configs (incl. BothByz)
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 360
