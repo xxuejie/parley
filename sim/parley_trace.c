@@ -408,7 +408,8 @@ static void write_net(sim_world_t *w, FILE *f, const char *action) {
       size_t n;
       parley_snapshot_t s;
       uint8_t ssig[PARLEY_SIG_SIZE];
-      if ((e[0] < SIM_MAX_PLAYERS) && (e[4] == PARLEY_MSG_SNAPSHOT) &&
+      /* (a snapshot staged for a player the server holds back is never sent: it supersedes nothing) */
+      if ((e[0] < SIM_MAX_PLAYERS) && !w->snap_hold[e[0]] && (e[4] == PARLEY_MSG_SNAPSHOT) &&
           (parley_decode_frame(e + 4u, (size_t)((uint16_t)e[2] | ((uint16_t)e[3] << 8)), &type, &msg, &n) == 0) &&
           (parley_decode_snapshot(msg, n, w->g.session_id, &s, ssig) == 0) && (s.tick > snap_max[e[0]])) snap_max[e[0]] = s.tick;
     }
