@@ -52,9 +52,15 @@ void sim_inbox_ack_posted(sim_inbox_t *in, uint8_t p, const uint8_t *framed, siz
   copy_pkt(in->ack[p], &in->ack_len[p], sizeof(in->ack[p]), framed, len);
 }
 
-void sim_inbox_heartbeat(sim_inbox_t *in, uint8_t p, const uint8_t *framed, size_t len) {
-  in->has_hb[p] = 1u;
-  copy_pkt(in->hb[p], &in->hb_len[p], sizeof(in->hb[p]), framed, len);
+void sim_inbox_post_input(sim_inbox_t *in, uint8_t p, const uint8_t *framed, size_t len, uint32_t tick) {
+  if (p >= SIM_MAX_PLAYERS) return;
+  if (in->n_posted[p] >= SIM_INBOX_POSTED_MAX) sim_abort("inbox: too many posted inputs for p%u", (unsigned)p + 1u);
+  if (len > SIM_INBOX_POSTED_SIZE) sim_abort("inbox: posted window too large (%zu bytes)", len);
+  const uint8_t i = in->n_posted[p]++;
+  memcpy(in->posted[p][i], framed, len);
+  in->posted_ref[p][i] = in->posted[p][i];
+  in->posted_len[p][i] = len;
+  in->posted_tick[p][i] = tick;
 }
 
 void sim_inbox_snapshot(sim_inbox_t *in, uint8_t p, const uint8_t *framed, size_t len) {
@@ -78,8 +84,8 @@ void sim_inbox_observe(sim_inbox_t *in, const parley_channel_t *srv, uint8_t to,
         sim_inbox_sync_after_ack(in, srv); /* ServerRecvAck: a resolved stall leaves the board */
       }
       break;
-    case PARLEY_MSG_HEARTBEAT:
-      if ((to == PARLEY_SERVER_SLOT) && (from < SIM_MAX_PLAYERS)) sim_inbox_heartbeat(in, from, pkt, len);
+    case PARLEY_MSG_INPUT_WINDOW:
+      if ((to == PARLEY_SERVER_SLOT) && (from < SIM_MAX_PLAYERS) && (cls == PARLEY_DELIVERY_INBOX)) sim_inbox_post_input(in, from, pkt, len, srv->server_tick);
       break;
     case PARLEY_MSG_SNAPSHOT:
       if (to < SIM_MAX_PLAYERS) sim_inbox_snapshot(in, to, pkt, len); /* PlayerRecvSnap: live receipts */

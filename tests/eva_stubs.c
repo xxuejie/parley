@@ -45,7 +45,7 @@ int parley_verify(const uint8_t sig65[PARLEY_SIG_SIZE], const uint8_t digest[PAR
 
 /* the signing-kind strings (real ones, so strlen sees proper strings) */
 const char *parley_sign_kind_str(parley_sign_kind_t kind) {
-  static const char *const names[] = {"OPEN", "JOIN", "INWIN", "SNAP", "CKPT", "ACK", "STALL", "CHALLENGE", "HEARTBEAT"};
+  static const char *const names[] = {"OPEN", "JOIN", "INWIN", "SNAP", "CKPT", "ACK", "STALL", "CHALLENGE", "RESERVED8"};
   return names[kind];
 }
 

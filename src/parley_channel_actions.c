@@ -9,7 +9,7 @@
  *     PARLEY_ERR_PRECONDITION and changes nothing (the action is disabled, as in the spec).
  *   - A precondition that references ANOTHER participant's private state (the spec reads
  *     whole-system state: "connected honest players have already sent tick t", "the client
- *     has a heartbeat on record", "pending inbox acks were delivered") is an obligation on
+ *     pending inbox acks were delivered", "pending posted inputs were taken in") is an obligation on
  *     the host / DST harness, documented at the action. The core never fabricates it.
  *   - The core may be STRICTER than the spec (ignore a malformed message the spec would
  *     accept): a stutter is always a legal spec behavior, so strictness never breaks replay.
@@ -376,6 +376,13 @@ int parley_channel_push_input(parley_channel_t *ch, const uint8_t *cmd, size_t l
     return rc;
   }
   emit_ev(ch, PARLEY_EVENT_INPUT_WINDOW_SENT, ch->cfg.my_slot, t, w.base_tick, NULL);
+  /* Force inclusion (spec InboxInputs): the same signed window is posted to the ordered inbox
+   * (the host stamps it with the server tick); a server that honours the inbox takes it in
+   * before processing any further tick, a censoring one leaves it pending and is slashed (J10). */
+  if (ch->cfg.inbox_inputs != 0u) {
+    const int prc = tx_push_frame(ch, PARLEY_SERVER_SLOT, PARLEY_DELIVERY_INBOX, PARLEY_MSG_INPUT_WINDOW, msg, mn);
+    if (prc != PARLEY_OK) return prc;
+  }
   STEP_INVARIANTS(ch);
   PARLEY_TRACE(ch, "PlayerSendInput");
   return PARLEY_OK;
@@ -389,7 +396,6 @@ static void stall_clear_if_resolved(parley_channel_t *ch, uint8_t p, uint32_t ne
  *    enforced here: ¬match_over ∧ server_tick < MaxTicks ∧ all players joined ∧
  *    (StallPub ≠ NONE ⇒ t > TAllow(k_last[p]) ⇒ Stall(k_last[p]+1) published)
  *    host duties: connected honest players have sent tick t; pending inbox acks delivered;
- *    clients at consec_missing = D-1 got their snapshot and a chance to heartbeat.
  * ========================================================================== */
 int parley_channel_advance_tick(parley_channel_t *ch, const uint8_t state_hash[PARLEY_DIGEST_SIZE], int32_t outcome) {
   if (!role_is(ch, PARLEY_ROLE_SERVER)) return PARLEY_ERR_ROLE;
@@ -653,37 +659,6 @@ int parley_channel_publish_stall(parley_channel_t *ch, uint8_t slot) {
 }
 
 /* ====================================================================== ==
- *  CLIENT — PlayerSendHeartbeat(p)
- *    HonestPlayers ∧ ¬match_over ∧ connected ∧ StallPub ≠ NONE ∧ server_tick > Warmup
- *    ∧ send_tick > server_tick - D ∧ consec_missing ≥ D - 1 ∧ ¬HasHeartbeatInWindow(p, server_tick+1)
- *    effect: inbox_hb'[p] = server_tick
- *    The client's view of server_tick is its newest verified snapshot tick (last_snap_tick);
- *    the DST's synchrony obligation guarantees it is current when this fires.
- * ========================================================================== */
-int parley_channel_send_heartbeat(parley_channel_t *ch) {
-  if (!role_is(ch, PARLEY_ROLE_CLIENT)) return PARLEY_ERR_ROLE;
-  if (ch->cfg.stall_publication == PARLEY_STALL_NONE) return PARLEY_ERR_PRECONDITION;
-  if (ch->seen_final || (ch->last_snap_tick <= ch->cfg.warmup_ticks)) return PARLEY_ERR_PRECONDITION;
-  if ((ch->send_tick + D_(ch) <= ch->last_snap_tick) || (ch->observed_consec_missing + 1u < D_(ch))) return PARLEY_ERR_PRECONDITION;
-  if (ch->inbox_hb + D_(ch) > ch->last_snap_tick + 1u) return PARLEY_ERR_PRECONDITION; /* a fresh heartbeat exists */
-  if (tx_free(ch) == 0u) return PARLEY_ERR_FULL;
-  uint8_t body[1u + PARLEY_SESSION_ID_SIZE + 4u];
-  const size_t bn = parley_encode_heartbeat_body(ch->cfg.my_slot, ch->genesis.session_id, ch->last_snap_tick, body, sizeof(body));
-  uint8_t msg[PARLEY_HEARTBEAT_SIZE];
-  uint8_t sig[PARLEY_SIG_SIZE];
-  if ((bn == 0u) || (sign_as(ch, PARLEY_SIGN_HEARTBEAT, body, bn, sig) != 0)) return PARLEY_ERR_CRYPTO;
-  memcpy(msg, body, bn);
-  memcpy(msg + bn, sig, PARLEY_SIG_SIZE);
-  ch->inbox_hb = ch->last_snap_tick;
-  const int rc = tx_push_frame(ch, PARLEY_SERVER_SLOT, PARLEY_DELIVERY_INBOX, PARLEY_MSG_HEARTBEAT, msg, sizeof(msg));
-  if (rc != PARLEY_OK) return rc;
-  emit_ev(ch, PARLEY_EVENT_HEARTBEAT_POSTED, ch->cfg.my_slot, ch->last_snap_tick, 0u, NULL);
-  STEP_INVARIANTS(ch);
-  PARLEY_TRACE(ch, "PlayerSendHeartbeat");
-  return PARLEY_OK;
-}
-
-/* ====================================================================== ==
  *  CLIENT — checkpoint verification (CkptValidForPlayer) and ack construction
  * ========================================================================== */
 typedef struct {
@@ -939,7 +914,6 @@ static int client_recv_stall(parley_channel_t *ch, const uint8_t *framed, size_t
  *    StallPub ≠ NONE ∧ HasPendingStallAck(p)
  *    mirror: ∃ issued ack with chunk ≥ k_due → inbox_ack' = that ack (ack-drop stall defeat)
  *    else   verify the embedded checkpoint (CkptValidForPlayer) → InboxAck, or reject
- *    inbox_hb' = IF ¬match_over ∧ inbox_ack'[p] = ACK THEN MAX2(inbox_hb, server_tick)
  * ========================================================================== */
 /* has the client already received (verified or rejected) a checkpoint for chunk k? */
 /* the evidence ring holds framed checkpoints [CHECKPOINT][frame]; k-identical records are one
@@ -1022,8 +996,6 @@ int parley_channel_fetch_inbox(parley_channel_t *ch) {
     }
   }
   ch->stall_cached_valid = 0u;
-  /* inbox_hb' (spec): ¬match_over ∧ inbox_ack'[p] = ACK ⇒ MAX2(inbox_hb, server_tick) */
-  if (!ch->seen_final && ch->inbox_ack[me].valid && (ch->last_snap_tick > ch->inbox_hb)) ch->inbox_hb = ch->last_snap_tick;
   STEP_INVARIANTS(ch);
   PARLEY_TRACE(ch, "PlayerFetchInbox");
   return PARLEY_OK;
@@ -1155,13 +1127,7 @@ int parley_channel_recv(parley_channel_t *ch, uint8_t from_slot, parley_delivery
         case PARLEY_MSG_INPUT_WINDOW: return server_recv_window(ch, from_slot, pkt, len);
         case PARLEY_MSG_ACK: return server_recv_ack(ch, from_slot, pkt, len, delivery == PARLEY_DELIVERY_INBOX);
         case PARLEY_MSG_SESSION_JOIN: return server_recv_join(ch, from_slot, pkt, len);
-        case PARLEY_MSG_HEARTBEAT: {
-          uint8_t slot, sid[32], sig[PARLEY_SIG_SIZE];
-          uint32_t tick;
-          if ((parley_decode_heartbeat(msg, n, &slot, sid, &tick, sig) != 0) || (slot != from_slot)) return PARLEY_OK;
-          if (verify_from(ch, from_slot, sig, PARLEY_SIGN_HEARTBEAT, msg, n - PARLEY_SIG_SIZE) == 1) ch->inbox_hb_view[from_slot] = tick;
-          return PARLEY_OK; /* no modeled effect */
-        }
+        case PARLEY_MSG_RESERVED_09: return PARLEY_OK; /* was HEARTBEAT: ignored */
         case PARLEY_MSG_CHALLENGE: {
           uint8_t slot, sid[32], sig[PARLEY_SIG_SIZE], snap[PARLEY_CHALLENGE_SNAP_SIZE], ssig[PARLEY_SIG_SIZE];
           uint32_t ka, st;

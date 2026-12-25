@@ -60,7 +60,7 @@ State(i) ==
   /\ inbox_order      = Trace[i][26]
   /\ inbox_chal       = Trace[i][27]
   /\ inbox_ack        = Trace[i][28]
-  /\ inbox_hb         = Trace[i][29]
+  /\ inbox_inputs     = Trace[i][29]
   /\ witness_ticks    = Trace[i][30]
   /\ excused_ticks    = Trace[i][31]
   /\ judge_state      = Trace[i][32]
@@ -70,8 +70,10 @@ State(i) ==
   /\ judged_k_last    = Trace[i][36]
   /\ server_slashed   = Trace[i][37]
   /\ withheld         = Trace[i][38]
-  /\ byz_ops          = Trace[i][39]
-  /\ byz_p_ops        = Trace[i][40]
+  /\ snap_hold        = Trace[i][39]
+  /\ inbox_mute       = Trace[i][40]
+  /\ byz_ops          = Trace[i][41]
+  /\ byz_p_ops        = Trace[i][42]
 
 (* One replayed step: a legal spec transition (Next is ParleyChannel's) whose
  * successor is exactly the next recorded state. *)
@@ -108,7 +110,7 @@ Step ==
   /\ inbox_order'     = Trace[idx + 1][26]
   /\ inbox_chal'      = Trace[idx + 1][27]
   /\ inbox_ack'       = Trace[idx + 1][28]
-  /\ inbox_hb'        = Trace[idx + 1][29]
+  /\ inbox_inputs'    = Trace[idx + 1][29]
   /\ witness_ticks'   = Trace[idx + 1][30]
   /\ excused_ticks'   = Trace[idx + 1][31]
   /\ judge_state'     = Trace[idx + 1][32]
@@ -118,8 +120,10 @@ Step ==
   /\ judged_k_last'   = Trace[idx + 1][36]
   /\ server_slashed'  = Trace[idx + 1][37]
   /\ withheld'        = Trace[idx + 1][38]
-  /\ byz_ops'         = Trace[idx + 1][39]
-  /\ byz_p_ops'       = Trace[idx + 1][40]
+  /\ snap_hold'       = Trace[idx + 1][39]
+  /\ inbox_mute'      = Trace[idx + 1][40]
+  /\ byz_ops'         = Trace[idx + 1][41]
+  /\ byz_p_ops'       = Trace[idx + 1][42]
 
 ReplayInit == idx = 1 /\ stuck = FALSE /\ State(1)
 

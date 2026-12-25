@@ -11,7 +11,7 @@
  *   5. premature forfeit (receipt in window)  -> SLASH; equiv_proven -> OK
  *   6. forfeit inside a stall                 -> no stall: SLASH; stall: OK; inbox ack: DISPUTED;
  *                                                challenge-first: SLASH
- *   7. heartbeat inside the window            -> DISPUTED
+ *   7. a censored input posted to the inbox   -> SLASH (J10), unless excused by a proper stall
  *   8. JudgeTimeoutVoid                       -> VOID_TIMEOUT, then terminal
  *   9. unauthenticated evidence               -> PARLEY_ERR_ARG, with the offending item named
  */
@@ -75,6 +75,7 @@ static parley_config_t base_cfg(parley_role_t role, uint8_t slot) {
   c.max_unacked_chunks = 1u; c.forfeit_timeout_ticks = 2u; c.stall_challenge_ticks = 2u;
   c.redundancy = 2u; c.cmd_bytes = 8u; c.max_cmd_bytes = 8u; c.max_window_bytes = 16u;
   c.protest_min = 1u; c.num_players = N; c.my_slot = slot; c.relay_inputs = 1u; c.witness_on = 0u;
+  c.inbox_inputs = 1u; /* force inclusion */
   c.snapshot_every_ticks = 1u;
   c.role = role; c.settlement_mode = PARLEY_SETTLEMENT_OPTIMISTIC; c.stall_publication = PARLEY_STALL_INBOX;
   return c;
@@ -270,7 +271,7 @@ static void test_tampered_log_rejected(void) {
   w = world_init();
   honest_match(w);
   g_trim_evidence = 1;
-  assert(settle(w, cand, 0u, &r) == PARLEY_OK && r.reject == PARLEY_JUDGE_REJ_J4);
+  assert(settle(w, cand, MAXT, &r) == PARLEY_OK && r.reject == PARLEY_JUDGE_REJ_J4);
   /* J4: tick 3 of p0 PRESENT with another command */
   memcpy(cand, w->srv.ch->canon_log.data, (size_t)N * MAXT * stride);
   cand[((0u * MAXT) + 2u) * stride + PARLEY_LOG_HDR] ^= 1u;
@@ -454,7 +455,7 @@ static void deliver_silent(world_t *w) {
 }
 
 /* the caller's world must come from world_init_d(MAXT - K * kl) */
-static void silent_p0(world_t *w, silent_t *sv, uint32_t kl, int heartbeat) {
+static void silent_p0(world_t *w, silent_t *sv, uint32_t kl, int stale_challenge) {
   sv->kl = kl;
   sv->t_allow = K * (kl + 1u); /* U = 1 */
   sv->stride = w->srv.ch->canon_log.stride;
@@ -476,11 +477,6 @@ static void silent_p0(world_t *w, silent_t *sv, uint32_t kl, int heartbeat) {
        * it. Already published -> PRECONDITION, nothing to do. */
       const int prc = parley_channel_publish_stall(w->srv.ch, 0u);
       assert((prc == PARLEY_OK) || (prc == PARLEY_ERR_PRECONDITION));
-      drain_tx(w); deliver_silent(w);
-    }
-    if (heartbeat && (t == MAXT)) {
-      /* p0 observed consec_missing = D - 1 on its latest snapshot: Tier-2 heartbeat */
-      assert(parley_channel_send_heartbeat(w->cli[0].ch) == PARLEY_OK);
       drain_tx(w); deliver_silent(w);
     }
     uint8_t sh[PARLEY_DIGEST_SIZE];
@@ -521,14 +517,14 @@ static void silent_p0(world_t *w, silent_t *sv, uint32_t kl, int heartbeat) {
     /* the case presents p0 as the server sees it (sealed = chunk kl): drop the InboxAck */
     w->cli[0].ch->issued_acks_len = (uint8_t)kl;
   }
-  /* the challenge carries its evidence: a server-signed snapshot for p0. heartbeat == 2 builds
-   * the sore loser's version instead, a stale snapshot at exactly T_allow(kl): a bare claim. */
+  /* the challenge carries its evidence: a server-signed snapshot for p0. stale_challenge == 2
+   * builds the sore loser's version instead, a stale snapshot at exactly T_allow(kl): a bare claim. */
   {
     parley_snapshot_t sn;
     memset(&sn, 0, sizeof(sn));
     memcpy(sn.session_id, w->g.session_id, PARLEY_SESSION_ID_SIZE);
     sn.slot = 0u;
-    sn.tick = (heartbeat == 2) ? sv->t_allow : MAXT;
+    sn.tick = (stale_challenge == 2) ? sv->t_allow : MAXT;
     sn.ack_tick = sn.tick;
     uint8_t sbody[PARLEY_SESSION_ID_SIZE + 50u];
     const size_t sbn = parley_encode_snapshot_body(&sn, sbody, sizeof(sbody));
@@ -623,44 +619,97 @@ static void test_forfeit_in_stall(void) {
   world_free(w); free(sv.cand);
 }
 
-/* heartbeat: forfeit outside a stall (kl = 3 -> T_allow = 8 >= end), p0 silent for the last two ticks */
-static void test_heartbeat_disputed(void) {
+static void censored_match_no_forfeit(world_t *w);
+
+/* J10 force inclusion. A censoring server drops p0's datagrams AND never takes p0's posted
+ * windows in (they stay on the board): ticks 2 and 5 settle MISSING while p0 was connected,
+ * not frozen, and had posted covering windows before those ticks were processed -> SLASH, forfeit
+ * or not. A player that merely goes silent (nothing posted for the silent ticks) still forfeits
+ * cleanly: there is no "I'm alive" claim that voids a forfeit any more. */
+static void test_force_inclusion_slashes(void) {
   parley_judge_result_t r;
-  world_t *w = world_init_d(MAXT - K * 3u); /* D = 2 */
-  silent_t sv;
-  silent_p0(w, &sv, 3u, 0);
-  assert(sv.t_allow == MAXT);
-  build_silent(w, &sv);
-  assert(w->cs->pl[0].inbox.stall == NULL && w->cs->pl[0].inbox.heartbeat == NULL);
-  assert(settle_silent(w, &r) == PARLEY_OK && r.reject == PARLEY_JUDGE_REJ_NONE);
-  assert(r.state == PARLEY_JUDGE_SETTLED_UNILATERAL && r.settled_forfeit[0] && r.judged_k_last[0] == 3u);
-  world_free(w); free(sv.cand);
-  /* p0 posted a Tier-2 heartbeat on its last snapshot (tick 7, inside the window): DISPUTED */
-  w = world_init_d(MAXT - K * 3u);
-  silent_p0(w, &sv, 3u, 1);
-  build_silent(w, &sv);
-  assert(w->cs->pl[0].inbox.heartbeat != NULL);
-  assert(settle_silent(w, &r) == PARLEY_OK && r.reject == PARLEY_JUDGE_REJ_NONE);
-  assert(r.state == PARLEY_JUDGE_VOID_DISPUTED && !r.server_slashed);
-  world_free(w); free(sv.cand);
-  /* p1's heartbeat offered as p0's is not p0's evidence: ARG */
-  w = world_init_d(MAXT - K * 3u);
-  silent_p0(w, &sv, 3u, 1);
-  build_silent(w, &sv);
+  world_t *w = world_init_d(MAXT - K * 2u);
   {
-    world_t *w2 = world_init_d(MAXT - K * 3u);
-    silent_t s2;
-    silent_p0(w2, &s2, 3u, 0);
-    uint8_t hb[64], hm[1u + PARLEY_HEARTBEAT_SIZE];
-    const size_t hbn = parley_encode_heartbeat_body(1u, w2->g.session_id, 7u, hb, sizeof(hb));
-    const size_t hmn = signed_pkt(PARLEY_MSG_HEARTBEAT, PARLEY_SIGN_HEARTBEAT, hb, hbn, w2->csec[1], hm, sizeof(hm));
-    w->cs->pl[0].inbox.heartbeat = hm; w->cs->pl[0].inbox.heartbeat_len = hmn;
-    assert(settle_silent(w, &r) == PARLEY_ERR_ARG);
-    uint8_t ep, ei;
-    assert(parley_judge_rejected_evidence(w->judge, &ep, &ei) == PARLEY_JUDGE_EV_INBOX && ep == 0u);
-    world_free(w2); free(s2.cand);
+    world_t *wh = w;
+    /* honest match with p0's windows censored: the posts are observed by the board, then dropped */
+    drain_tx(wh); deliver(wh);
+    for (uint32_t t = 1u; t <= MAXT; t++) {
+      uint8_t cmd[8];
+      for (uint8_t i = 0u; i < N; i++) {
+        for (uint8_t j = 0u; j < 8u; j++) cmd[j] = (uint8_t)(i * 100u + t * 10u + j);
+        assert(parley_channel_push_input(wh->cli[i].ch, cmd, 8u) == PARLEY_OK);
+      }
+      drain_tx(wh);
+      if ((t == 2u) || (t == 5u)) { /* the server sees neither copy of p0's window for tick t */
+        for (size_t i = 0u; i < wh->qlen;) {
+          if ((wh->q[i].to == PARLEY_SERVER_SLOT) && (wh->q[i].from == 0u) && (wh->q[i].pkt[0] == PARLEY_MSG_INPUT_WINDOW)) {
+            if (wh->q[i].cls == PARLEY_DELIVERY_INBOX) sim_inbox_observe(wh->inbox, wh->srv.ch, wh->q[i].to, 0u, PARLEY_DELIVERY_INBOX, wh->q[i].pkt, wh->q[i].len); /* on the board */
+            memmove(&wh->q[i], &wh->q[i + 1u], sizeof(wh->q[0]) * (wh->qlen - i - 1u)); wh->qlen--;
+          } else i++;
+        }
+      }
+      deliver(wh);
+      uint8_t sh[PARLEY_DIGEST_SIZE];
+      (void)test_state_hash(NULL, t, sh);
+      assert(parley_channel_advance_tick(wh->srv.ch, sh, 0) == PARLEY_OK);
+      drain_tx(wh); deliver(wh);
+    }
+    drain_tx(wh); deliver(wh);
+    assert(wh->inbox->n_posted[0] == MAXT);
+    parley_channel_view_t v; parley_channel_inspect(wh->srv.ch, &v);
+    assert(v.match_over == 1u && !v.players[0].forfeited);
+    assert(parley_log_state(wh->srv.ch, &wh->srv.ch->canon_log, 0u, 2u) == PARLEY_LOG_MISSING);
   }
-  world_free(w); free(sv.cand);
+  assert(settle(w, NULL, 0u, &r) == PARLEY_OK && r.reject == PARLEY_JUDGE_REJ_NONE);
+  assert(r.state == PARLEY_JUDGE_VOID_SERVER_FAULT && r.server_slashed);
+  world_free(w);
+  /* the same match with the posts suppressed before the board sees them (no J10 evidence) and no
+   * witness: nothing proves the censorship, the match settles: the board is what makes J10 */
+  world_t *w1 = world_init_d(MAXT - K * 2u);
+  censored_match_no_forfeit(w1);
+  assert(settle(w1, NULL, 0u, &r) == PARLEY_OK && r.reject == PARLEY_JUDGE_REJ_NONE);
+  assert(r.state != PARLEY_JUDGE_VOID_SERVER_FAULT && !r.server_slashed);
+  world_free(w1);
+  /* a player frozen under a properly published stall that keeps sending: its posted windows
+   * cover the frozen ticks, which are MISSING and excused: no slash, the forfeit stands */
+  world_t *w2 = world_init_dw(2u, 0); /* D = 2: two frozen ticks forfeit */
+  {
+    world_t *wf = w2;
+    g_drop_ckpts_to_p0 = 1; g_drop_ckpts_after_chunk = 2u; /* p0 stops acking at chunk 2 */
+    drain_tx(wf); deliver_silent(wf);
+    for (uint32_t t = 1u; t <= MAXT; t++) {
+      uint8_t cmd[8];
+      for (uint8_t i = 0u; i < N; i++) {
+        for (uint8_t j = 0u; j < 8u; j++) cmd[j] = (uint8_t)(i * 100u + t * 10u + j);
+        assert(parley_channel_push_input(wf->cli[i].ch, cmd, 8u) == PARLEY_OK); /* p0 keeps sending (and posting) */
+      }
+      drain_tx(wf); deliver_silent(wf);
+      if (t > K * 2u) {
+        const int prc = parley_channel_publish_stall(wf->srv.ch, 0u);
+        assert((prc == PARLEY_OK) || (prc == PARLEY_ERR_PRECONDITION));
+        drain_tx(wf); deliver_silent(wf);
+      }
+      uint8_t sh[PARLEY_DIGEST_SIZE];
+      (void)test_state_hash(NULL, t, sh);
+      assert(parley_channel_advance_tick(wf->srv.ch, sh, 0) == PARLEY_OK);
+      drain_tx(wf); deliver_silent(wf);
+    }
+    parley_channel_view_t v; parley_channel_inspect(wf->srv.ch, &v);
+    if (0) fprintf(stderr, "DBG frozen sender: forfeited=%u stalled=%u k_last=%u consec=%u end=%u over=%u stall=%u order=%u excused-bits=%u\n", v.players[0].forfeited, v.players[0].stalled, v.players[0].k_last, v.players[0].consec_missing, v.end_tick, v.match_over, wf->inbox->has_stall[0], wf->inbox->order[0], wf->excused[0][0]);
+    assert(v.players[0].forfeited && v.players[0].stalled);
+    assert(wf->inbox->has_stall[0] && (wf->inbox->order[0] == PARLEY_INBOX_STALL_FIRST));
+    for (uint32_t t = K * 2u + 1u; t <= MAXT; t++) parley_bitmap_set(wf->excused[0], t); /* as the DST derives it */
+    assert(wf->inbox->n_posted[0] == MAXT);
+  }
+  g_drop_ckpts_to_p0 = 0;
+  build_case(w2, NULL, 0u);
+  {
+    parley_judge_result_t r2;
+    memset(&r2, 0, sizeof(r2)); r2.settled_log = w2->settled; r2.log_stride = w2->srv.ch->canon_log.stride;
+    assert(parley_judge_settle(w2->judge, &w2->cs->c, &r2) == PARLEY_OK && r2.reject == PARLEY_JUDGE_REJ_NONE);
+    assert(r2.state == PARLEY_JUDGE_SETTLED_UNILATERAL && !r2.server_slashed && r2.settled_forfeit[0]);
+  }
+  world_free(w2);
 }
 
 /* Tier-3 witness (J8): ticks the witness saw p send that settle MISSING are the server's
@@ -812,6 +861,37 @@ static void test_protest_sticky(void) {
   world_free(w);
 }
 
+/* The Judge is total (spec JudgeSettle, second disjunct): when none of the logs the server may
+ * submit is acceptable -- here the server's own log fails J4 (a sealed chunk it re-wrote) and
+ * so does every single-tick edit -- the server has produced nothing it can account for:
+ * VOID_SERVER_FAULT with the server slashed, never a match that cannot resolve. */
+static void test_no_acceptable_log(void) {
+  parley_judge_result_t r;
+  world_t *w = world_init_d(MAXT - K * 2u);
+  honest_match(w);
+  g_trim_evidence = 1; /* no checkpoints/receipts in evidence: the tampering is caught by J4, not J2b */
+  /* re-write two ticks of the sealed chunk 1 in the claimed log: no single-tick edit repairs it */
+  uint8_t *cand = (uint8_t *)malloc((size_t)N * MAXT * w->srv.ch->canon_log.stride);
+  assert(cand != NULL);
+  memcpy(cand, w->srv.ch->canon_log.data, (size_t)N * MAXT * w->srv.ch->canon_log.stride);
+  uint8_t *e1 = cand + (size_t)1u * MAXT * w->srv.ch->canon_log.stride;
+  uint8_t *e2 = e1 + 2u * w->srv.ch->canon_log.stride;
+  assert((e1[0] == PARLEY_LOG_PRESENT) && (e2[0] == PARLEY_LOG_PRESENT));
+  e1[PARLEY_LOG_HDR] ^= 1u;
+  e2[PARLEY_LOG_HDR] ^= 1u;
+  assert(settle(w, cand, MAXT, &r) == PARLEY_OK && r.reject == PARLEY_JUDGE_REJ_J4);
+  /* the host has tried every candidate: the fallback */
+  memset(&r, 0, sizeof(r)); r.settled_log = w->settled; r.log_stride = w->srv.ch->canon_log.stride;
+  assert(parley_judge_no_acceptable_log(w->judge, &r) == PARLEY_OK);
+  assert(r.state == PARLEY_JUDGE_VOID_SERVER_FAULT && r.server_slashed && r.reject == PARLEY_JUDGE_REJ_NONE);
+  assert(r.judged_k_last[0] == MAXT / K && r.settled_log[0] == PARLEY_LOG_NONE);
+  assert(parley_judge_no_acceptable_log(w->judge, &r) == PARLEY_ERR_PRECONDITION); /* terminal */
+  assert(parley_judge_settle(w->judge, &w->cs->c, &r) == PARLEY_ERR_PRECONDITION);
+  free(cand);
+  world_free(w);
+  g_trim_evidence = 0;
+}
+
 static void test_timeout_void(void) {
   world_t *w = world_init();
   parley_judge_result_t r;
@@ -857,14 +937,16 @@ int main(void) {
   printf("  premature forfeit -> SLASH; equiv_proven -> stands: OK\n");
   test_forfeit_in_stall();
   printf("  forfeit in stall: no stall SLASH / stall OK / inbox ack DISPUTED / challenge-first SLASH: OK\n");
-  test_heartbeat_disputed();
-  printf("  heartbeat in window -> DISPUTED: OK\n");
+  test_force_inclusion_slashes();
+  printf("  censored posted input -> SLASH (J10); silent player -> forfeit stands; frozen under a stall -> excused: OK\n");
   test_witness_slash();
   test_witness_censorship_without_forfeit();
   test_protest_sticky();
   printf("  PROTEST is sticky: censored early chunks close ZK_COOP, not OPTIMISTIC: OK\n");
   printf("  witnessed censorship without forfeit -> SLASH; below M / equivocated -> stands: OK\n");
   printf("  witness: unexcused witnessed MISSING -> SLASH, excused -> stands: OK\n");
+  test_no_acceptable_log();
+  printf("  no acceptable candidate log -> VOID_SERVER_FAULT, slashed (total Judge): OK\n");
   test_timeout_void();
   printf("  JudgeTimeoutVoid + terminal: OK\n");
   test_bad_evidence_named();

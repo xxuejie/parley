@@ -46,13 +46,14 @@ make lib          # production static library: -O2 -DNDEBUG, instrumentation str
 make test         # unit, match and Judge tests + crypto vectors, ASan/UBSan, instrumentation ENABLED
 make test-msan    # the same tests + a DST run under MemorySanitizer (everything rebuilt from source)
 make check-strip  # proves production object code is byte-identical with/without the gates
-make tla-fast     # TLC exhaustive, Honest + ByzServerNone + ByzPlayers (~45 min; ByzPlayers ~18M states)
+make tla-fast     # TLC exhaustive, Honest + ByzServerNone + ByzPlayers (~45 min; ByzPlayers ~14M states)
+make tla-byz-players  # ByzPlayers alone (the honest-server-never-slashed guard)
 make tla          # TLC exhaustive, all 6 configs (~60 min; BothByz alone ~35 min; big disk for metadir)
 make tla-sim      # scaled multi-fault simulation
 make sim          # build the DST harness (parley_sim)
 make trace-replay      # C DST traces replayed against the spec by TLC (6 honest seeds)
-make trace-replay-byz  # every Byzantine fault hook (forced and random) and the witness, replayed (27 runs)
-make goldens       # 21 netlab scenarios (loss, delay, blackout bursts, every fault) with an asserted Judge
+make trace-replay-byz  # every Byzantine fault hook (forced and random) and the witness, replayed (28 runs)
+make goldens       # 22 netlab scenarios (loss, delay, blackout bursts, every fault) with an asserted Judge
                    # verdict, each trace replayed by TLC; the list is tests/goldens.txt
 make swarm         # the DST swarm: thousands of random seeds x network/fault configurations under
                    # ASan/UBSan, every run must end in a Judge step, a sample replayed by TLC (~15 min for 2000)

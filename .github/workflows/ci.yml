@@ -3,10 +3,10 @@
 #
 #   pull requests and pushes to main:
 #     tests (clang + gcc, ASan/UBSan) + Judge vectors   strip gate, libFuzzer, wasm32 runtime, MSan
-#     TLC trace replay (6 + 27 runs) + 21 goldens        exhaustive TLC: Honest, ByzServerNone, ByzPlayers, simulation
+#     TLC trace replay (6 + 27 runs) + 21 goldens        exhaustive TLC: Honest, ByzServerNone, ByzServer, ByzServerWitness, ByzPlayers, simulation
 #     DST swarm (1500 runs, 30 replays)                 CBMC (84 light harnesses + regression)
 #   pushes to main, nightly (03:17 UTC) and manual runs additionally:
-#     exhaustive TLC on all 6 configs (BothByz alone is 1-2 h on 4 cores)
+#     exhaustive TLC on BothByz (1-2 h on 4 cores)
 #     Frama-C EVA report (opam-built, cached)           10k-run swarm (400 replays)
 #
 # CBMC's two full round-trip harnesses (make cbmc-heavy) need ~34 GB RAM, more than a standard
@@ -104,9 +104,9 @@ jobs:
           path: build/traces/
 
   tla-fast:
-    name: exhaustive TLC (Honest, ByzServerNone) + scaled simulation
+    name: exhaustive TLC (Honest, ByzServerNone, ByzServer, ByzServerWitness) + scaled simulation
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
         with:
@@ -114,10 +114,10 @@ jobs:
       - uses: ./.github/actions/setup-tlc
         with:
           heap: 10g
-      - run: make tla-honest tla-byz-server-none tla-sim
+      - run: make tla-honest tla-byz-server-none tla-byz-server tla-byz-server-witness tla-sim
 
   # the honest-server config is the "no false slash" guard (Byzantine player: equivocation, ack
-  # withholding, disconnect, witness framing, bare challenges): ~18M distinct states
+  # withholding, disconnect, witness framing, bare challenges, inbox posts): ~14M distinct states
   tla-byz-players:
     name: "exhaustive TLC (ByzPlayers: honest server never slashed)"
     runs-on: ubuntu-latest
@@ -132,7 +132,7 @@ jobs:
       - run: make tla-byz-players
 
   tla-full:
-    name: exhaustive TLC, all 6 configs (incl. BothByz)
+    name: "exhaustive TLC (BothByz: Byzantine server and player together)"
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 480
@@ -143,7 +143,7 @@ jobs:
       - uses: ./.github/actions/setup-tlc
         with:
           heap: 10g
-      - run: make tla
+      - run: make tla-both-byz
 
   # ---------------------------------------------------------- DST swarm ----
   swarm:

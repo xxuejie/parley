@@ -25,7 +25,7 @@ const char *parley_sign_kind_str(parley_sign_kind_t kind) {
     case PARLEY_SIGN_ACK: return "ACK";
     case PARLEY_SIGN_STALL: return "STALL";
     case PARLEY_SIGN_CHALLENGE: return "CHALLENGE";
-    case PARLEY_SIGN_HEARTBEAT: return "HEARTBEAT";
+    case PARLEY_SIGN_RESERVED8: return "RESERVED8";
     default: return "";
   }
 }

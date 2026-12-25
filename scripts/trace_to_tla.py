@@ -23,9 +23,9 @@ VARS = ["server_tick", "match_over", "end_tick", "forfeited", "consec_missing",
         "server_receipted", "issued_ckpts", "best_ack", "server_gone",
         "sent", "send_tick", "k_acked", "connected", "receipted", "ckpts_recv", "protested",
         "issued_acks", "equiv_proven",
-        "net", "inbox_stall", "inbox_order", "inbox_chal", "inbox_ack", "inbox_hb", "witness_ticks", "excused_ticks",
+        "net", "inbox_stall", "inbox_order", "inbox_chal", "inbox_ack", "inbox_inputs", "witness_ticks", "excused_ticks",
         "judge_state", "settled", "settled_forfeit", "tail_judged", "judged_k_last",
-        "server_slashed", "withheld", "byz_ops", "byz_p_ops"]
+        "server_slashed", "withheld", "snap_hold", "inbox_mute", "byz_ops", "byz_p_ops"]
 
 
 def state_tuple(st):
@@ -89,15 +89,15 @@ def main():
     for name in ("K", "U", "D", "Warmup", "MaxTicks", "R", "ProtestMin", "M", "WT", "SnapEvery", "MaxByzOps", "MaxByzPlayerOps"):
         cfg.append("  %s = %s" % (name, c[name]))
     cfg.append('  StallPub = "%s"' % c["StallPub"])
-    for name in ("ByzServer", "Lossy", "WitnessOn"):
-        cfg.append("  %s = %s" % (name, "TRUE" if c[name] else "FALSE"))
+    for name in ("ByzServer", "Lossy", "WitnessOn", "InboxInputs"):
+        cfg.append("  %s = %s" % (name, "TRUE" if c.get(name, False) else "FALSE"))
     cfg.append("  ByzPlayers = {%s}" % ", ".join('"%s"' % p for p in header.get("byz_players", [])))
     bad = header.get("config", {}).get("bad_replay")
     cfg.append("  BadReplay = %s" % (('"%s"' % bad) if bad else '"none"'))
     cfg.append("INVARIANTS")
     for inv in ("TypeOK", "NoForgedInputSettled", "NoRetroactiveDropSettled", "NoUnpunishedEquivocation",
                 "BoundedUnilateralTail", "SuffixMonotonicityEnforced", "NoMaliciousStallForfeit",
-                "NoFalseServerSlash", "NoStuck"):
+                "NoFalseServerSlash", "NoUnpunishedWitnessCensorship", "NoCensoredInputSettled", "NoStuck"):
         cfg.append("  " + inv)
     with open(out_cfg, "w") as f:
         f.write("\n".join(cfg) + "\n")

@@ -16,7 +16,6 @@
  *   Ack           171
  *   Stall         41 + Checkpoint + 65   (signs the embedded checkpoint's body)
  *   CheckpointRequest 13   (unsigned hint; routed over the authenticated reliable channel)
- *   Heartbeat     102   InboxClaim{HEARTBEAT}
  *   Challenge     106   InboxClaim{STALL_CHALLENGE} (41 + 65)
  *
  * Digests: Keccak-256("PARLEY/V1/" || kind || body) with body = the fields marked [signed].
@@ -38,7 +37,7 @@ extern "C" {
 #define PARLEY_DOMAIN_LEN 10u
 
 /* ---- canonical parameter block (part of SessionOpen and Checkpoint headers) ------- */
-#define PARLEY_PARAMS_SIZE 43u /* 41 + snapshot_every_ticks(2) */
+#define PARLEY_PARAMS_SIZE 44u /* 41 + snapshot_every_ticks(2) + inbox_inputs(1) */
 size_t parley_encode_params(const parley_config_t *cfg, uint8_t *out, size_t cap);
 int parley_decode_params(const uint8_t *in, size_t len, parley_config_t *cfg); /* role/my_slot zeroed */
 
@@ -157,12 +156,7 @@ int parley_decode_stall(const uint8_t *in, size_t len, parley_stall_msg_t *st, u
 size_t parley_encode_ckpt_request(uint8_t slot, uint64_t session_id_short, uint32_t chunk_k, uint8_t *out, size_t cap);
 int parley_decode_ckpt_request(const uint8_t *in, size_t len, uint8_t *slot, uint32_t *chunk_k);
 
-/* ---- InboxClaim: HEARTBEAT / STALL_CHALLENGE (client -> inbox, signed) ---------- */
-#define PARLEY_HEARTBEAT_SIZE 102u
-/* [signed HEARTBEAT] session_id[32] slot tick */
-size_t parley_encode_heartbeat_body(uint8_t slot, const uint8_t session_id[32], uint32_t tick, uint8_t *out, size_t cap);
-int parley_decode_heartbeat(const uint8_t *in, size_t len, uint8_t *slot, uint8_t session_id[32], uint32_t *tick,
-                            uint8_t sig[65]);
+/* ---- InboxClaim: STALL_CHALLENGE (client -> inbox, signed) ---------------------- */
 #define PARLEY_CHALLENGE_SNAP_SIZE 128u /* the embedded snapshot message, payload stripped: parley_snapshot_wire_size(0) */
 #define PARLEY_CHALLENGE_SIZE 234u /* body 41 + snapshot 128 + sig 65 */
 /* [signed CHALLENGE] session_id[32] slot k_acked snap_tick */

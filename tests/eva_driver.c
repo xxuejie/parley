@@ -133,7 +133,6 @@ int main(void) {
     for (uint8_t i = 0u; i < N; i++) {
       Frama_C_make_unknown((char *)cmd, 8u);
       if (nd(0, 4) != 0) (void)parley_channel_push_input(w->cli[i], cmd, 8u); /* sometimes a player skips a tick */
-      (void)parley_channel_send_heartbeat(w->cli[i]);
     }
     drain_tx(w); deliver(w);
     for (uint8_t p = 0u; p < N; p++) (void)parley_channel_publish_stall(w->srv, p);

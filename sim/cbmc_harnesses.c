@@ -90,10 +90,6 @@ static uint8_t *hostile(size_t len) {
   int h_join_##LEN(void) { uint8_t *in = hostile(LEN); uint8_t slot, sid[32], od[32], sig[65]; \
     (void)parley_decode_session_join(in, LEN, &slot, sid, od, sig); return 0; }
 
-#define H_hb(LEN) \
-  int h_hb_##LEN(void) { uint8_t *in = hostile(LEN); uint8_t slot, sid[32], sig[65]; uint32_t tick; \
-    (void)parley_decode_heartbeat(in, LEN, &slot, sid, &tick, sig); return 0; }
-
 #define H_chal(LEN) \
   int h_chal_##LEN(void) { uint8_t *in = hostile(LEN); uint8_t slot, sid[32], sig[65]; uint32_t ka, st; \
     uint8_t snap[PARLEY_CHALLENGE_SNAP_SIZE]; (void)parley_decode_challenge(in, LEN, &slot, sid, &ka, &st, snap, sig); return 0; }
@@ -111,7 +107,6 @@ static uint8_t *hostile(size_t len) {
  * stall:      0 287 288 289 327 328 329 887 888 889            (41 + ckpt + 65)
  * open:       0 64 65 96 100 139 140 160 161 200 203 204 290 291 292 343 344 345 1088 1089 1090  (N=1: 291, N=2: 344, N=16: 1089)
  * join:       0 129 130 131                      (exact 130)
- * heartbeat:  0 101 102 103                      (exact 102)
  * challenge:  0 108 109 110                     (exact 109)
  * request:    0 12 13 14                         (exact 13)
  * --------------------------------------------------------------------------- */
@@ -123,7 +118,6 @@ H_ckpt(0) H_ckpt(141) H_ckpt(142) H_ckpt(181) H_ckpt(182) H_ckpt(183) H_ckpt(221
 H_stall(0) H_stall(287) H_stall(288) H_stall(289) H_stall(327) H_stall(328) H_stall(329) H_stall(887) H_stall(888) H_stall(889)
 H_open(0) H_open(64) H_open(65) H_open(96) H_open(100) H_open(139) H_open(140) H_open(160) H_open(161) H_open(200) H_open(203) H_open(204) H_open(290) H_open(291) H_open(292) H_open(343) H_open(344) H_open(345) H_open(1088) H_open(1089) H_open(1090)
 H_join(0) H_join(129) H_join(130) H_join(131)
-H_hb(0) H_hb(101) H_hb(102) H_hb(103)
 H_chal(0) H_chal(108) H_chal(109) H_chal(110)
 H_req(0) H_req(12) H_req(13) H_req(14)
 

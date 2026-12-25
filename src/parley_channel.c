@@ -3,7 +3,7 @@
  * parley_channel.c — Sans-I/O state-channel state machine (one participant per instance).
  * This file: configuration, memory layout, init/genesis binding, ring/log/bitmap
  * helpers, event & tx plumbing. The protocol actions (advance_tick, push_input,
- * publish_stall, send_heartbeat, recv) are in parley_channel_actions.c.
+ * publish_stall, recv) are in parley_channel_actions.c.
  */
 #include "parley_channel.h"
 
@@ -46,6 +46,7 @@ int parley_config_validate(const parley_config_t *cfg) {
   if ((cfg->settlement_mode != PARLEY_SETTLEMENT_OPTIMISTIC) && (cfg->settlement_mode != PARLEY_SETTLEMENT_ZK_REQUIRED)) return PARLEY_ERR_CONFIG;
   if ((cfg->stall_publication != PARLEY_STALL_NONE) && (cfg->stall_publication != PARLEY_STALL_INBOX) &&
       (cfg->stall_publication != PARLEY_STALL_WITNESS)) return PARLEY_ERR_CONFIG;
+  if ((cfg->inbox_inputs != 0u) && (cfg->stall_publication == PARLEY_STALL_NONE)) return PARLEY_ERR_CONFIG; /* force inclusion rides on the inbox */
   if (cfg->role == PARLEY_ROLE_CLIENT) {
     if (cfg->my_slot >= cfg->num_players) return PARLEY_ERR_CONFIG;
   }

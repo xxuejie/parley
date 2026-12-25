@@ -26,7 +26,8 @@
  *   equiv <p> <hex> <hex> two windows signed by p that disagree on a tick
  *   stall <p> <hex>       the unresolved CheckpointStall published for p (framed)
  *   iack <p> <hex>        the CheckpointAck p posted to the inbox (framed)
- *   hb <p> <hex>          p's latest Heartbeat (framed)
+ *   input <p> <tick> <hex>  an InputWindowPacket p posted to the inbox (framed), stamped with the
+ *                         server tick it was posted at (force inclusion, J10); repeatable
  *   chal <p> <hex>        p's StallChallenge (framed), when order is CHALLENGE_FIRST
  *   order <p> <NONE|STALL_FIRST|CHALLENGE_FIRST>   the inbox board's record for p
  *   witness <p> <hex>     bitmap (bit t-1 = tick t witnessed on time), max_ticks bits
@@ -69,7 +70,11 @@ typedef struct {
   const uint8_t *snaps[PARLEY_MAX_PLAYERS][MAX_PKTS], *wins[PARLEY_MAX_PLAYERS][MAX_PKTS];
   size_t acks_len[PARLEY_MAX_PLAYERS][MAX_PKTS], ckpts_len[PARLEY_MAX_PLAYERS][MAX_PKTS];
   size_t snaps_len[PARLEY_MAX_PLAYERS][MAX_PKTS], wins_len[PARLEY_MAX_PLAYERS][MAX_PKTS];
-  buf_t stall[PARLEY_MAX_PLAYERS], iack[PARLEY_MAX_PLAYERS], hb[PARLEY_MAX_PLAYERS], chal[PARLEY_MAX_PLAYERS], equiv[PARLEY_MAX_PLAYERS][2];
+  buf_t stall[PARLEY_MAX_PLAYERS], iack[PARLEY_MAX_PLAYERS], chal[PARLEY_MAX_PLAYERS], equiv[PARLEY_MAX_PLAYERS][2];
+  buf_t posted_buf[PARLEY_MAX_PLAYERS][MAX_PKTS]; /* windows posted to the inbox */
+  const uint8_t *posted[PARLEY_MAX_PLAYERS][MAX_PKTS];
+  uint32_t posted_tick[PARLEY_MAX_PLAYERS][MAX_PKTS];
+  size_t posted_len[PARLEY_MAX_PLAYERS][MAX_PKTS];
   buf_t witness[PARLEY_MAX_PLAYERS], excused[PARLEY_MAX_PLAYERS];
   uint8_t log[PARLEY_MAX_PLAYERS * 1024u * (PARLEY_LOG_HDR + PARLEY_MAX_CMD_BYTES)];
   size_t log_stride;
@@ -214,9 +219,14 @@ static void load(const char *path, bundle_t *b) {
     } else if ((strcmp(cmd, "iack") == 0) && (ntok == 3)) {
       put(&b->iack[slot], tok[2], lineno);
       e->inbox.ack = b->iack[slot].data; e->inbox.ack_len = b->iack[slot].len;
-    } else if ((strcmp(cmd, "hb") == 0) && (ntok == 3)) {
-      put(&b->hb[slot], tok[2], lineno);
-      e->inbox.heartbeat = b->hb[slot].data; e->inbox.heartbeat_len = b->hb[slot].len;
+    } else if ((strcmp(cmd, "input") == 0) && (ntok == 4)) {
+      if (e->n_posted >= MAX_PKTS) fail("too many posted inputs", lineno);
+      const uint8_t idx = e->n_posted++;
+      put(&b->posted_buf[slot][idx], tok[3], lineno);
+      b->posted[slot][idx] = b->posted_buf[slot][idx].data;
+      b->posted_tick[slot][idx] = (uint32_t)strtoul(tok[2], NULL, 10);
+      b->posted_len[slot][idx] = b->posted_buf[slot][idx].len;
+      e->posted_windows = b->posted[slot]; e->posted_lens = b->posted_len[slot]; e->posted_ticks = b->posted_tick[slot];
     } else if ((strcmp(cmd, "chal") == 0) && (ntok == 3)) {
       put(&b->chal[slot], tok[2], lineno);
       e->inbox.challenge = b->chal[slot].data; e->inbox.challenge_len = b->chal[slot].len;

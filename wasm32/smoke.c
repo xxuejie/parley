@@ -15,7 +15,7 @@ int parley_wasm32_smoke(void) {
   parley_channel_t *ch = parley_channel_init(mem, sizeof(mem), &c, &g, mem, NULL, NULL, &st);
   if (ch != NULL) {
     x += parley_channel_advance_tick(ch, mem, 0) + parley_channel_publish_stall(ch, 0) +
-         parley_channel_push_input(ch, mem, 1) + parley_channel_send_heartbeat(ch) + parley_channel_fetch_inbox(ch);
+         parley_channel_push_input(ch, mem, 1) + parley_channel_fetch_inbox(ch);
     uint8_t to, cls, buf[8]; size_t len;
     x += parley_channel_poll_tx(ch, &to, (parley_delivery_t *)&cls, buf, sizeof(buf), &len);
     parley_event_t ev; x += parley_channel_poll_event(ch, &ev);

@@ -33,7 +33,7 @@ typedef enum parley_sign_kind {
   PARLEY_SIGN_ACK = 5,        /* "ACK":   CheckpointAck              */
   PARLEY_SIGN_STALL = 6,      /* "STALL": CheckpointStall            */
   PARLEY_SIGN_CHALLENGE = 7,  /* "CHALLENGE": InboxClaim{STALL_CHALLENGE} */
-  PARLEY_SIGN_HEARTBEAT = 8   /* "HEARTBEAT": InboxClaim{HEARTBEAT}  */
+  PARLEY_SIGN_RESERVED8 = 8    /* was HEARTBEAT: retired with the heartbeat */
 } parley_sign_kind_t;
 
 const char *parley_sign_kind_str(parley_sign_kind_t kind);

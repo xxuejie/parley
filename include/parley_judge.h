@@ -4,12 +4,13 @@
  *
  * The Judge is a PURE verifier over SIGNED evidence. It never trusts the server's claimed
  * log: every commitment chain is recomputed from the claimed log and compared with what the
- * parties actually signed, every window / receipt / stall / ack / heartbeat is verified
+ * parties actually signed, every window / receipt / stall / ack / posted input is verified
  * against the SessionOpen keys before it is used. Sans-I/O like the channel: the host
  * assembles a case from packets it observed and gets the spec's verdict.
  *
- *   parley_judge_settle()       == JudgeSettle        for ONE candidate claimed log
- *   parley_judge_timeout_void() == JudgeTimeoutVoid
+ *   parley_judge_settle()            == JudgeSettle        for ONE candidate claimed log
+ *   parley_judge_no_acceptable_log() == JudgeSettle's fallback: no candidate is acceptable
+ *   parley_judge_timeout_void()      == JudgeTimeoutVoid
  *
  * The result carries the spec's (judge_state, settled, settled_forfeit, tail_judged,
  * judged_k_last, server_slashed). A candidate log that fails J1/J4/J5/J6 is NOT a verdict:
@@ -63,8 +64,6 @@ typedef struct parley_judge_inbox_view {
   size_t stall_len;
   const uint8_t *ack;             /* framed CheckpointAck p posted to the inbox (latest), or NULL */
   size_t ack_len;
-  const uint8_t *heartbeat;       /* framed HEARTBEAT from p (latest), or NULL */
-  size_t heartbeat_len;
   const uint8_t *challenge;       /* framed STALL_CHALLENGE from p (required when order == CHALLENGE_FIRST) */
   size_t challenge_len;
 } parley_judge_inbox_view_t;
@@ -82,6 +81,10 @@ typedef struct parley_judge_player_evidence {
   const uint8_t *const *snaps; const size_t *snap_lens; uint8_t n_snaps;
   /* InputWindowPackets of p the server ingested (used_windows[p]): the tail candidates */
   const uint8_t *const *used_windows; const size_t *used_lens; uint8_t n_used;
+  /* inbox_inputs only: InputWindowPackets p posted to the ordered inbox (force inclusion), each
+   * with the server tick the board stamped it with. J10: a tick posted before it was processed
+   * that settles MISSING, outside a properly published stall, slashes the server. */
+  const uint8_t *const *posted_windows; const size_t *posted_lens; const uint32_t *posted_ticks; uint8_t n_posted;
   /* equiv_proven[p]: two windows signed by p that disagree on a tick, or NULL */
   const uint8_t *equiv_w1; size_t equiv_len1;
   const uint8_t *equiv_w2; size_t equiv_len2;
@@ -130,6 +133,14 @@ int parley_judge_settle(parley_judge_t *j, const parley_judge_case_t *c, parley_
 
 /* JudgeTimeoutVoid: the server stalled forever; every player voids. */
 int parley_judge_timeout_void(parley_judge_t *j, parley_judge_result_t *r);
+
+/* The Judge is total (spec JudgeSettle, second disjunct): when NONE of the logs the server may
+ * submit (its own log and the single-tick edits of it) is acceptable, the server has produced
+ * nothing it can account for, which is its fault: VOID_SERVER_FAULT with the server slashed.
+ * The host calls this after parley_judge_settle rejected every candidate (it owns the
+ * candidate list, exactly CandidateLogs in the spec); judged_k_last comes from the evidence of
+ * the last case tried, which parley_judge_settle authenticated. */
+int parley_judge_no_acceptable_log(parley_judge_t *j, parley_judge_result_t *r);
 
 const char *parley_judge_state_str(parley_judge_state_t st);
 

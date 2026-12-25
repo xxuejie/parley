@@ -56,7 +56,7 @@ void parley_trace_emit_(const void *obj, const char *action, const char *file, i
 int parley_inv_init_state(const parley_channel_t *ch) {
   if (ch->server_tick != 0u || ch->match_over != 0u || ch->end_tick != 0u) return 0;
   if (ch->send_tick != 0u || ch->k_acked != 0u || ch->protested != 0u) return 0;
-  if (ch->inbox_order != PARLEY_INBOX_NONE || ch->inbox_hb != 0u) return 0;
+  if (ch->inbox_order != PARLEY_INBOX_NONE) return 0;
   if (ch->issued_acks_len != 0u || ch->issued_ckpts.len != 0u || ch->ckpts_recv.len != 0u) return 0;
   for (uint8_t p = 0u; p < PARLEY_MAX_PLAYERS; p++) {
     if (ch->forfeited[p] != 0u || ch->consec_missing[p] != 0u || ch->k_last[p] != 0u || ch->stalled[p] != 0u) return 0;
@@ -88,7 +88,6 @@ int parley_inv_type_ok(const parley_channel_t *ch) {
   if (ch->k_acked > max_chunks) return 0;
   if (ch->protested > 1u || ch->match_over > 1u) return 0;
   if (ch->inbox_order > PARLEY_INBOX_CHALLENGE_FIRST) return 0;
-  if (ch->inbox_hb > ch->cfg.max_ticks) return 0;
   for (uint8_t p = 0u; p < ch->cfg.num_players; p++) {
     if (ch->k_last[p] > max_chunks) return 0;
     if (ch->consec_missing[p] > ch->cfg.forfeit_timeout_ticks) return 0;

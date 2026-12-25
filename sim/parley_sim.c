@@ -44,11 +44,11 @@
  * environment, discharged here before each ServerAdvanceTick (honest players only):
  *   - every connected client has sent its tick-t input (host pacing, t <= server_tick + 1)
  *   - a client at consec_missing = D-1 whose next tick would be missing (or past T_allow)
- *     has observed its latest snapshot and posts a heartbeat (inbox synchrony)
+     * posted its inputs to the inbox (force inclusion)
  *   - pending inbox acks are delivered before the server advances
  *   - a stall is published (and answered through the inbox) before a player is frozen
  * If an obligation cannot be met the harness aborts loudly instead of producing an
- * illegal trace. Snapshots are delivered losslessly: the spec models the client's heartbeat
+ * illegal trace. Snapshots are delivered losslessly: the spec models
  * guard on the true consec_missing, whereas a C client behind a dropped snapshot would observe
  * a stale one (a known gap of this harness).
  */
@@ -194,6 +194,14 @@ static void sim_sign(const uint8_t secret[32], parley_sign_kind_t kind, const ui
  * subject to loss (the spec's NetDrop); retransmissions of a withheld checkpoint never
  * enter the spec's net */
 /* stage one polled packet (from `ch`) into the delivery queue and the spec's net */
+/* hand a posted input to the C server right now, inside the posting step and untraced (the
+ * C's NetDeliverWin line is held back: the spec has no separate action for it) */
+static void deliver_posted_input_now(sim_world_t *w, const sim_msg_t *m) {
+  w->suppress_sink++;
+  if (parley_channel_recv(w->srv, m->from, PARLEY_DELIVERY_INBOX, m->pkt, m->len) != PARLEY_OK) sim_fail("posted input: recv");
+  w->suppress_sink--;
+}
+
 static void stage_tx_pkt(sim_world_t *w, parley_channel_t *ch, uint8_t to, parley_delivery_t cls, const uint8_t *buf, size_t len) {
   sim_msg_t m;
   m.to = to;
@@ -216,11 +224,26 @@ static void stage_tx_pkt(sim_world_t *w, parley_channel_t *ch, uint8_t to, parle
     sim_msg_t d = m;
     d.to = targets[i];
     if ((d.cls == PARLEY_DELIVERY_UNRELIABLE) && (d.pkt[0] == PARLEY_MSG_INPUT_WINDOW) && sim_flip(w, w->burst_bad ? 1.0 : w->loss)) {
-      sim_trace_emit(w, "NetDrop"); /* the window was staged in net at the previous traced state */
-      continue;
+      if (w->defer_drops) d.drop_pending = 1u; /* dropped right after the composed step's own line */
+      else {
+        sim_trace_emit(w, "NetDrop"); /* the window was staged in net at the previous traced state */
+        continue;
+      }
     }
     /* a snapshot may be lost (unreliable: superseded anyway) unless the recipient is at
-     * consec_missing = D-1, which it must observe to heartbeat (inbox synchrony) */
+     * consec_missing = D-1 */
+    /* ByzServerWithholdSnap: no snapshots to a held player */
+    if ((d.pkt[0] == PARLEY_MSG_SNAPSHOT) && (d.to < w->cfg.num_players) && w->snap_hold[d.to]) continue;
+    /* a censoring server (inbox_mute) never takes p's posted inputs in: the post is on the
+     * board (recorded above) but never reaches the server */
+    if ((d.cls == PARLEY_DELIVERY_INBOX) && (d.pkt[0] == PARLEY_MSG_INPUT_WINDOW) && (d.from < w->cfg.num_players)) {
+      sim_inbox_observe(w->inbox, w->srv, d.to, d.from, (parley_delivery_t)d.cls, d.pkt, d.len); /* on the board */
+      /* spec: a server that honours the inbox takes the post in at posting time (so the step
+       * that posts it leaves it in server_windows, with equivocation detected there); a
+       * censoring server (inbox_mute) leaves it pending, which is what J10 punishes */
+      if (!w->inbox_mute[d.from]) deliver_posted_input_now(w, &d);
+      continue;
+    }
     if ((d.cls == PARLEY_DELIVERY_UNRELIABLE) && (d.pkt[0] == PARLEY_MSG_SNAPSHOT) && (w->snap_loss > 0.0) &&
         (d.to < w->cfg.num_players) && (w->srv->consec_missing[d.to] + 1u < w->cfg.forfeit_timeout_ticks) && sim_flip(w, w->snap_loss)) {
       net_add_msg(w, &d); /* lost, but the spec never drops a snapshot: it lingers in net until superseded */
@@ -240,13 +263,25 @@ static void stage_tx_pkt(sim_world_t *w, parley_channel_t *ch, uint8_t to, parle
       if ((parley_decode_frame(d.pkt, d.len, &type, &msg, &n) == 0) && (parley_decode_checkpoint(msg, n, &c, sig) == 0) && (c.tick < w->srv->server_tick)) continue;
     }
     d.ghost = (uint8_t)sim_msg_is_ghost(w, &d);
+    d.drop_pending = 0u;
     if (d.deliver_at == 0u) d.deliver_at = w->round;
     /* the inbox board is public: a published stall or a posted claim is on it as soon as the
      * party stages it (spec ServerPublishStall / PlayerRecvSnap / PlayerFetchInbox /
-     * PlayerSendHeartbeat), whether or not the recipient ever receives the packet */
+     * PlayerSendInput's posted window), whether or not the recipient ever receives the packet */
     if ((d.cls == PARLEY_DELIVERY_INBOX) && (d.pkt[0] != PARLEY_MSG_ACK)) sim_inbox_observe(w->inbox, w->srv, d.to, d.from, (parley_delivery_t)d.cls, d.pkt, d.len);
     queue_add(w, &d);
     net_add_msg(w, &d);
+  }
+}
+
+/* drop the windows whose loss was rolled inside the composed input step, each as its own NetDrop
+ * step after the PlayerSendInput line */
+static void drop_deferred(sim_world_t *w) {
+  for (size_t i = 0u; i < w->qlen;) {
+    if (w->q[i].drop_pending) {
+      net_consume_record(w, &w->q[i]);
+      sim_trace_emit(w, "NetDrop");
+    } else i++;
   }
 }
 
@@ -269,7 +304,7 @@ static void drain_tx(sim_world_t *w) {
  * signed window never enters net -- the witness receives it and hands it to the server before
  * the step ends, so the step leaves it in server_windows, and every tick of it beyond the
  * server clock counts as witnessed on time. Anything else the client had queued (acks,
- * heartbeats, challenges) is staged normally. Traced as `action`. */
+ * challenges, posted inputs) is staged normally. Traced as `action`. */
 static void witness_send(sim_world_t *w, uint8_t p, const uint8_t *cmd, size_t len, const char *action) {
   w->suppress_sink = 1; /* the C emits "PlayerSendInput" itself; we emit the composed step */
   if (parley_channel_push_input(w->cli[p], cmd, len) != PARLEY_OK) sim_fail("push_input");
@@ -419,22 +454,6 @@ static void deliver_all(sim_world_t *w) {
   }
 }
 
-/* does any delivered window of p cover tick t? (honest windows are consistent) */
-static int window_covers(sim_world_t *w, uint8_t p, uint32_t t) {
-  const parley_ring_t *r = &w->srv->server_windows[p];
-  for (uint16_t i = 0u; i < r->len; i++) {
-    parley_input_window_t iw;
-    uint8_t sig[PARLEY_SIG_SIZE];
-    uint8_t type;
-    const uint8_t *msg;
-    size_t n;
-    if (parley_decode_frame(parley_ring_at(r, (uint16_t)((r->head + i) % r->cap)), r->stride, &type, &msg, &n) != 0) continue;
-    if (parley_decode_input_window(msg, n, w->g.session_id, &iw, sig) != 0) continue;
-    if ((t >= iw.base_tick) && (t < iw.base_tick + iw.count)) return 1;
-  }
-  return 0;
-}
-
 static uint32_t t_allow(const parley_config_t *c, uint32_t kl) {
   const uint32_t t = c->checkpoint_interval * (kl + c->max_unacked_chunks);
   return (t > c->warmup_ticks) ? t : c->warmup_ticks;
@@ -446,8 +465,8 @@ static uint32_t chunk_of(const parley_config_t *c, uint32_t t) { return ((t - 1u
 static uint8_t g_witness;                /* --witness 1: WitnessOn = TRUE, StallPub = "WITNESS" */
 static const char *g_case_out = NULL;    /* --case-out FILE: write the Judge's evidence bundle + expected verdict */
 static uint8_t g_delay_ack = 0;         /* --delay-ack N: reliable-class (Channel 0) delivery delay in rounds */
-static double g_snap_loss = 0.0;        /* --snap-loss P: snapshot loss (never the snapshot a client needs to heartbeat) */
-static double g_burst = 0.0;            /* --burst P: Gilbert-Elliott burst entry probability per round (windows lost for sure) */
+static double g_snap_loss = 0.0;        /* --snap-loss P: snapshot loss (never the snapshot a client is about to need) */
+static double g_burst = 0.0;            /* --burst P: Gilbert-Elliott burst entry probability per round (a burst round: every datagram is lost; the inbox path is modelled reliable) */
 static const char *g_expect = NULL;     /* --expect STATE: exit non-zero unless the Judge ends in this state */
 static uint8_t g_byz_no_stall = 0;      /* --byz-no-stall 1: a Byzantine server that builds every stall its honest core requires but never posts one */
 
@@ -478,6 +497,7 @@ static void world_init(sim_world_t *w, uint64_t seed, uint32_t ticks, double los
   c->role = PARLEY_ROLE_SERVER;
   c->settlement_mode = PARLEY_SETTLEMENT_OPTIMISTIC;
   c->stall_publication = g_witness ? PARLEY_STALL_WITNESS : PARLEY_STALL_INBOX;
+  c->inbox_inputs = 1u; /* force inclusion on whenever there is an inbox (spec InboxInputs) */
   c->witness_on = g_witness;
   for (uint8_t i = 0u; i < SIM_MAX_PLAYERS; i++) w->connected[i] = 1u;
   for (uint32_t t = 0u; t <= ticks; t++) {
@@ -662,7 +682,17 @@ static int hk_live_censor(sim_world_t *w) {
       if (parley_decode_frame(parley_ring_at(r, (uint16_t)((r->head + i) % r->cap)), r->stride, &type, &msg, &n) != 0) continue;
       if (parley_decode_input_window(msg, n, w->g.session_id, &iw, sig) != 0) continue;
       if (iw.base_tick + iw.count - 1u <= w->srv->server_tick) continue; /* no tick beyond the clock to censor */
-      ring_remove_at(r, i);
+      /* spec: server_windows' = server_windows[p] \ {w}, a set: the datagram copy and the
+       * identical inbox copy (force inclusion) leave together */
+      {
+        const uint8_t *victim = parley_ring_at(r, (uint16_t)((r->head + i) % r->cap));
+        for (uint16_t j = (uint16_t)(r->len - 1u); j > i; j--) {
+          const uint16_t k = (uint16_t)((r->head + j) % r->cap);
+          if (memcmp(parley_ring_at(r, k), victim, r->stride) == 0) ring_remove_at(r, j);
+        }
+        ring_remove_at(r, i);
+      }
+      w->inbox_mute[p] = 1u; /* spec: the inbox copies of p's windows stay pending from now on */
       w->byz_ops++;
       sim_trace_emit(w, "ByzServerLiveCensor");
       return 1;
@@ -672,6 +702,21 @@ static int hk_live_censor(sim_world_t *w) {
 }
 
 /* ByzServerStallForever: only JudgeTimeoutVoid remains possible afterwards */
+/* ByzServerWithholdSnap: stop sending snapshots to an honest player (the receipts that let it
+ * see its inputs arrive). Against force inclusion this blinds nobody: the player posts every
+ * window to the inbox regardless, and the Judge needs no receipt to see a censored tick. */
+static int hk_withhold_snap(sim_world_t *w) {
+  if (!g_byz_server || (w->byz_ops >= g_max_server_ops) || w->srv->match_over || w->server_gone) return 0;
+  for (uint8_t p = 0u; p < w->cfg.num_players; p++) {
+    if (!is_honest(p) || w->snap_hold[p]) continue;
+    w->snap_hold[p] = 1u;
+    w->byz_ops++;
+    sim_trace_emit(w, "ByzServerWithholdSnap");
+    return 1;
+  }
+  return 0;
+}
+
 static int hk_stall_forever(sim_world_t *w) {
   if ((w->srv->server_tick != 1u) && (w->srv->server_tick != w->cfg.checkpoint_interval)) return 0; /* spec bound: server_tick \in {1, K} */
   if (w->byz_ops >= g_max_server_ops || w->srv->match_over) return 0;
@@ -690,9 +735,9 @@ static void server_hook(sim_world_t *w) {
   drain_tx(w); /* a fresh checkpoint is still in the server's tx ring: stage it into net/queue */
   if (g_force_hook != NULL) { /* forced: every opportunity (each with probability --server-p) until it applies */
     if ((g_server_p < 1.0) && !sim_flip(w, g_server_p)) return; /* no RNG draw at the default: seeded runs stay byte-identical */
-    int (*fh[6])(sim_world_t *) = {hk_forge, hk_retro_drop, hk_equivocate, hk_withhold_ckpt, hk_live_censor, hk_stall_forever};
-    const char *fn[6] = {"byz_server_forge", "byz_server_retro_drop", "byz_server_equivocate", "byz_server_withhold_ckpt", "byz_server_live_censor", "byz_server_stall_forever"};
-    for (int i = 0; i < 6; i++) {
+    int (*fh[7])(sim_world_t *) = {hk_forge, hk_retro_drop, hk_equivocate, hk_withhold_ckpt, hk_live_censor, hk_stall_forever, hk_withhold_snap};
+    const char *fn[7] = {"byz_server_forge", "byz_server_retro_drop", "byz_server_equivocate", "byz_server_withhold_ckpt", "byz_server_live_censor", "byz_server_stall_forever", "byz_server_withhold_snap"};
+    for (int i = 0; i < 7; i++) {
       if (hook_named(fn[i], g_force_hook) && fh[i](w)) {
         if (!g_hook_every) g_force_hook = NULL; /* one shot unless --hook-every */
         return;
@@ -702,9 +747,9 @@ static void server_hook(sim_world_t *w) {
   }
   if (!sim_flip(w, g_byz_p)) return;
   /* try the hooks in a seeded random order until one applies */
-  int (*hooks[6])(sim_world_t *) = {hk_forge, hk_retro_drop, hk_equivocate, hk_withhold_ckpt, hk_live_censor, hk_stall_forever};
-  uint8_t order[6] = {0u, 1u, 2u, 3u, 4u, 5u};
-  for (int i = 5; i > 0; i--) {
+  int (*hooks[7])(sim_world_t *) = {hk_forge, hk_retro_drop, hk_equivocate, hk_withhold_ckpt, hk_live_censor, hk_stall_forever, hk_withhold_snap};
+  uint8_t order[7] = {0u, 1u, 2u, 3u, 4u, 5u, 6u};
+  for (int i = 6; i > 0; i--) {
     const uint8_t j = (uint8_t)(sim_rand(w) % (uint8_t)(i + 1));
     const uint8_t tmp = order[i];
     order[i] = order[j];
@@ -766,6 +811,10 @@ static int hk_player_equivocate(sim_world_t *w, uint8_t p) {
   memcpy(m.pkt, framed, fl);
   queue_add(w, &m);
   net_add_msg(w, &m);
+  /* spec ByzPlayerEquivocate with InboxInputs: the conflicting window is also posted, in time
+   * only when the tick is not yet processed (server_tick < t); a server that honours the inbox
+   * takes that post in now, which is also where the equivocation is detected */
+  if ((w->cfg.inbox_inputs != 0u) && (w->srv->server_tick < t)) stage_tx_pkt(w, w->cli[p], PARLEY_SERVER_SLOT, PARLEY_DELIVERY_INBOX, framed, fl);
   w->byz_p_ops++;
   sim_trace_emit(w, "ByzPlayerEquivocate");
   return 1;
@@ -957,8 +1006,11 @@ static void judge_settle(sim_world_t *w) {
     free(cand);
     free(cs);
   } else {
+    /* spec JudgeSettle, second disjunct: no candidate is acceptable, the server has produced
+     * nothing it can account for: VOID_SERVER_FAULT with the server slashed */
+    if (parley_judge_no_acceptable_log(w->judge, r) != PARLEY_OK) sim_abort("judge (no acceptable log)");
+    sim_trace_emit(w, "JudgeSettle");
     free(cand);
-    fprintf(stderr, "parley_sim: JudgeSettle not enabled for the submitted log (reject=%u); match stays OPEN\n", r->reject);
     free(cs);
   }
 }
@@ -1046,8 +1098,9 @@ int main(int argc, char **argv) {
       first = 0;
     }
   }
-  fprintf(w->out, "],\"Lossy\":%s,\"WitnessOn\":%s,\"M\":2,\"WT\":4,\"SnapEvery\":%u,\"MaxByzOps\":%u,\"MaxByzPlayerOps\":%u",
-          ((loss > 0.0) || (w->burst > 0.0)) ? "true" : "false", (w->cfg.witness_on != 0u) ? "true" : "false", w->cfg.snapshot_every_ticks, g_max_server_ops, g_max_player_ops);
+  fprintf(w->out, "],\"Lossy\":%s,\"WitnessOn\":%s,\"InboxInputs\":%s,\"M\":2,\"WT\":4,\"SnapEvery\":%u,\"MaxByzOps\":%u,\"MaxByzPlayerOps\":%u",
+          ((loss > 0.0) || (w->burst > 0.0)) ? "true" : "false", (w->cfg.witness_on != 0u) ? "true" : "false", (w->cfg.inbox_inputs != 0u) ? "true" : "false",
+          w->cfg.snapshot_every_ticks, g_max_server_ops, g_max_player_ops);
   if (g_bad_replay_slot < w->cfg.num_players) fprintf(w->out, ",\"bad_replay\":\"%s\"", sim_player_name(g_bad_replay_slot));
   fputs("},\"players\":[", w->out);
   for (uint8_t p = 0u; p < w->cfg.num_players; p++) fprintf(w->out, "%s\"%s\"", p ? "," : "", sim_player_name(p));
@@ -1081,7 +1134,16 @@ int main(int argc, char **argv) {
       if (!w->connected[p]) continue;
       const uint8_t cmd[8] = {cmd_for_tick(t), cmd_for_tick(t), cmd_for_tick(t), cmd_for_tick(t), cmd_for_tick(t), cmd_for_tick(t), cmd_for_tick(t), cmd_for_tick(t)};
       if (w->cfg.witness_on == 0u) {
+        /* composed step (the inbox copy is staged, and taken in, before the step's state line);
+         * datagram loss rolled while staging is applied right after the line, as NetDrop */
+        w->suppress_sink = 1;
         if (parley_channel_push_input(w->cli[p], cmd, 8u) != PARLEY_OK) sim_fail("push_input");
+        w->defer_drops = 1;
+        drain_tx(w);
+        w->defer_drops = 0;
+        w->suppress_sink = 0;
+        sim_trace_emit(w, "PlayerSendInput");
+        drop_deferred(w);
         continue;
       }
       const uint32_t ta = t_allow(&w->cfg, w->srv->k_last[p]);
@@ -1104,16 +1166,6 @@ int main(int argc, char **argv) {
     server_hook(w);
     deliver_all(w);
     if (w->server_gone) break; /* only JudgeTimeoutVoid remains in the spec */
-    /* (D) inbox synchrony: an HONEST client at consec_missing = D-1 must have a heartbeat on
-     *     record if its next tick would be missing or it is past T_allow */
-    for (uint8_t p = 0u; p < w->cfg.num_players; p++) {
-      if (!is_honest(p) || !w->connected[p]) continue;
-      if (w->srv->consec_missing[p] + 1u != w->cfg.forfeit_timeout_ticks) continue;
-      const int need = (t > t_allow(&w->cfg, w->srv->k_last[p])) || !window_covers(w, p, t);
-      const int rc = parley_channel_send_heartbeat(w->cli[p]);
-      if (need && (rc != PARLEY_OK)) sim_fail("synchrony obligation unmet: client cannot heartbeat");
-      if (rc == PARLEY_OK) deliver_all(w);
-    }
     /* (E) a player about to be frozen must have its stall published; an honest client
      *     answers through the inbox (a Byzantine player may not) */
     for (uint8_t p = 0u; p < w->cfg.num_players; p++) {

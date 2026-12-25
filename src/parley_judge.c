@@ -14,10 +14,10 @@
  * 1..c.tick equals c.commit[p]": any altered, added or dropped PRESENT tick in 1..c.tick
  * changes the hash (J2b), and likewise for the sealed chunk of an ack (J4).
  *
- * inbox_hb: the spec records the server tick at which p's heartbeat was posted and clears it
- * on every PRESENT tick of p. The evidence is the HEARTBEAT packet (p's signed claim of the
- * latest tick it observed == the server tick for an honest client); a PRESENT tick of p
- * after it consumes it, which the Judge derives from the claimed log.
+ * J10 force inclusion: every window p posted to the ordered inbox, with the server tick the
+ * board stamped it with. A tick that settles MISSING although a consistent window covering it
+ * was posted before that tick was processed (within the tail, outside a properly published
+ * stall) is the server's doing: slash.
  */
 #include "parley_judge.h"
 
@@ -56,8 +56,7 @@ typedef struct {
   uint32_t chal_k;      /* the challenge on record: claimed chunk (ChallengeValid) */
   uint32_t chal_tick;   /* ... and the attached server-signed snapshot's tick (0 = no valid snapshot) */
   uint32_t inbox_ack_chunk;
-  uint8_t has_hb;
-  uint32_t hb_tick;
+  uint8_t n_posted;
   uint8_t n_used;
   uint8_t win_ok[PJ_MAX_EVID]; /* window i verified (signature + shape) */
   uint8_t equiv_proven;
@@ -318,6 +317,13 @@ static int pj_intake_windows(parley_judge_t *j, uint8_t p, const parley_judge_pl
     if (!pl->win_ok[i]) PJ_FAIL(PARLEY_JUDGE_EV_WINDOWS, p, i);
   }
   pl->n_used = e->n_used;
+  if ((e->n_posted > PJ_MAX_EVID) || ((e->n_posted != 0u) && ((e->posted_windows == NULL) || (e->posted_lens == NULL) || (e->posted_ticks == NULL))))
+    PJ_FAIL(PARLEY_JUDGE_EV_WINDOWS, p, 0u);
+  for (uint8_t i = 0u; i < e->n_posted; i++) { /* authenticated now; re-read for J10 at settlement */
+    if (!pj_load_window(j, e->posted_windows[i], e->posted_lens[i], p, &w)) PJ_FAIL(PARLEY_JUDGE_EV_WINDOWS, p, i);
+    if (e->posted_ticks[i] > j->max_ticks) PJ_FAIL(PARLEY_JUDGE_EV_WINDOWS, p, i);
+  }
+  pl->n_posted = e->n_posted;
   return 0;
 }
 
@@ -364,19 +370,6 @@ static int pj_intake_inbox(parley_judge_t *j, uint8_t p, const parley_judge_inbo
     if (pj_verify(j, p, sig, PARLEY_SIGN_ACK, msg, n - PARLEY_SIG_SIZE) != 1) PJ_FAIL(PARLEY_JUDGE_EV_INBOX, p, 0u);
     pl->has_inbox_ack = 1u;
     pl->inbox_ack_chunk = a.chunk;
-  }
-  if (v->heartbeat != NULL) {
-    uint8_t type, slot, sid[PARLEY_SESSION_ID_SIZE], sig[PARLEY_SIG_SIZE];
-    const uint8_t *msg;
-    size_t n;
-    uint32_t tick;
-    if ((parley_decode_frame(v->heartbeat, v->heartbeat_len, &type, &msg, &n) != 0) || (type != PARLEY_MSG_HEARTBEAT)) PJ_FAIL(PARLEY_JUDGE_EV_INBOX, p, 0u);
-    if (parley_decode_heartbeat(msg, n, &slot, sid, &tick, sig) != 0) PJ_FAIL(PARLEY_JUDGE_EV_INBOX, p, 0u);
-    if ((slot != p) || (memcmp(sid, j->genesis.session_id, PARLEY_SESSION_ID_SIZE) != 0)) PJ_FAIL(PARLEY_JUDGE_EV_INBOX, p, 0u);
-    if (pj_verify(j, p, sig, PARLEY_SIGN_HEARTBEAT, msg, n - PARLEY_SIG_SIZE) != 1) PJ_FAIL(PARLEY_JUDGE_EV_INBOX, p, 0u);
-    if (tick > j->max_ticks) PJ_FAIL(PARLEY_JUDGE_EV_INBOX, p, 0u);
-    pl->has_hb = 1u;
-    pl->hb_tick = tick;
   }
   if (v->order == PARLEY_INBOX_CHALLENGE_FIRST) {
     uint8_t type, slot, sid[PARLEY_SESSION_ID_SIZE], sig[PARLEY_SIG_SIZE], snap[PARLEY_CHALLENGE_SNAP_SIZE], ssig[PARLEY_SIG_SIZE];
@@ -512,17 +505,6 @@ static int pj_excess_witness_drops(const parley_judge_t *j, const parley_judge_c
   return 0;
 }
 
-/* HasHeartbeatInWindow(p, claimed_end) == inbox_hb[p] > 0 /\ inbox_hb[p] > claimed_end - D,
- * with the spec's reset: any PRESENT tick of p after the heartbeat clears it */
-static int pj_hb_in_window(const parley_judge_t *j, const parley_judge_case_t *c, uint8_t p, uint32_t claimed_end) {
-  const pj_player_t *pl = &j->pl[p];
-  if (!pl->has_hb || (pl->hb_tick == 0u)) return 0;
-  for (uint32_t t = pl->hb_tick + 1u; t <= claimed_end; t++) {
-    if (pj_log_state(j, c, p, t) == PARLEY_LOG_PRESENT) return 0;
-  }
-  return (pl->hb_tick + j->d) > claimed_end;
-}
-
 /* TailWindows(p, kl, log): used windows of p that cover a PRESENT tick beyond K*kl and agree
  * with the log on every such tick. Fills idx[], returns the count (<= PARLEY_JUDGE_MAX_TAIL). */
 static uint8_t pj_tail_windows(const parley_judge_t *j, const parley_judge_case_t *c, uint8_t p, uint32_t kl,
@@ -548,7 +530,35 @@ static uint8_t pj_tail_windows(const parley_judge_t *j, const parley_judge_case_
   return n;
 }
 
-static int pj_verdict(const parley_judge_t *j, const parley_judge_case_t *c, uint8_t p, uint32_t claimed_end, uint32_t kl);
+/* J10 (spec ForceInclusionViolated(p, log, kl)): some window posted in time for its last tick t
+ * (posted_tick < t; the earlier ticks of its span were already processed when it was posted),
+ * t <= T_allow(kl), t not excused by a proper stall, the claimed log MISSING at t, and the window
+ * agreeing with the log on every tick of its span the log shows as played. */
+static int pj_force_inclusion_violated(const parley_judge_t *j, const parley_judge_case_t *c, uint8_t p, uint32_t kl) {
+  const parley_judge_player_evidence_t *e = &c->players[p];
+  const uint8_t *excused = j->excused + (size_t)p * pj_bitmap_bytes(j->max_ticks);
+  const uint32_t cap = pj_t_allow(j, kl);
+  for (uint8_t i = 0u; i < e->n_posted; i++) {
+    parley_input_window_t w;
+    if (!pj_load_window(j, e->posted_windows[i], e->posted_lens[i], p, &w)) continue;
+    int consistent = 1;
+    for (uint32_t t2 = w.base_tick; (t2 < w.base_tick + w.count) && consistent; t2++) {
+      if (pj_log_state(j, c, p, t2) != PARLEY_LOG_PRESENT) continue;
+      const uint8_t *wc; uint16_t wl;
+      const uint8_t *le = c->claimed_log + ((size_t)p * j->max_ticks + (t2 - 1u)) * c->log_stride;
+      const uint16_t ll = (uint16_t)((uint16_t)le[1] | ((uint16_t)le[2] << 8));
+      if (!pj_window_cmd(j, &w, t2, &wc, &wl) || !pj_cmds_equal(wc, wl, le + PARLEY_LOG_HDR, ll)) consistent = 0;
+    }
+    if (!consistent) continue;
+    {
+      const uint32_t t = w.base_tick + w.count - 1u; /* the tick the window was posted for */
+      if ((e->posted_ticks[i] < t) && (t <= cap) && !pj_bitmap_test(excused, t) && (pj_log_state(j, c, p, t) == PARLEY_LOG_MISSING)) return 1;
+    }
+  }
+  return 0;
+}
+
+static int pj_verdict(const parley_judge_t *j, uint8_t p, uint32_t claimed_end, uint32_t kl);
 static void pj_write_empty_log(const parley_judge_t *j, parley_judge_result_t *r);
 
 int parley_judge_settle(parley_judge_t *j, const parley_judge_case_t *c, parley_judge_result_t *r) {
@@ -711,7 +721,7 @@ int parley_judge_settle(parley_judge_t *j, const parley_judge_case_t *c, parley_
   /* verdicts (J7/J8) */
   int any_slash = 0, any_disputed = 0;
   for (uint8_t p = 0u; p < j->n; p++) {
-    const int v = pj_verdict(j, c, p, claimed_end, kl_map[p]);
+    const int v = pj_verdict(j, p, claimed_end, kl_map[p]);
     if (v == 2) any_slash = 1;
     else if (v == 1) any_disputed = 1;
   }
@@ -720,6 +730,10 @@ int parley_judge_settle(parley_judge_t *j, const parley_judge_case_t *c, parley_
    * not that player was forfeited (censor D-1 ticks, let one through, repeat: no forfeit). */
   for (uint8_t p = 0u; p < j->n; p++) {
     if (!j->pl[p].equiv_proven && pj_excess_witness_drops(j, c, p, &c->players[p])) any_slash = 1;
+  }
+  /* J10 force inclusion (spec ForceInclusionViolated): a posted, consistent input left MISSING */
+  for (uint8_t p = 0u; p < j->n; p++) {
+    if (!j->pl[p].equiv_proven && pj_force_inclusion_violated(j, c, p, kl_map[p])) any_slash = 1;
   }
   for (uint8_t p = 0u; p < j->n; p++) r->judged_k_last[p] = kl_map[p];
   if (any_slash || any_disputed) {
@@ -766,14 +780,13 @@ int parley_judge_settle(parley_judge_t *j, const parley_judge_case_t *c, parley_
 }
 
 /* ForfeitVerdict(p) : 0 OK, 1 DISPUTED, 2 SLASH */
-static int pj_verdict(const parley_judge_t *j, const parley_judge_case_t *c, uint8_t p, uint32_t claimed_end, uint32_t kl) {
+static int pj_verdict(const parley_judge_t *j, uint8_t p, uint32_t claimed_end, uint32_t kl) {
   const pj_player_t *pl = &j->pl[p];
   if (!pl->forfeited) return 0;
   if (pl->equiv_proven) return 0;
   if (pj_premature_forfeit(j, p, claimed_end)) return 2;
   const int in_stall = claimed_end > pj_t_allow(j, kl);
   if (!in_stall) {
-    if (!j->stall_pub_none && pj_hb_in_window(j, c, p, claimed_end)) return 1;
     return 0;
   }
   if (j->stall_pub_none) {
@@ -800,6 +813,24 @@ int parley_judge_timeout_void(parley_judge_t *j, parley_judge_result_t *r) {
   if (j->state != PARLEY_JUDGE_OPEN) return PARLEY_ERR_PRECONDITION;
   j->state = PARLEY_JUDGE_VOID_TIMEOUT;
   r->state = PARLEY_JUDGE_VOID_TIMEOUT;
+  if (r->settled_log != NULL) pj_write_empty_log(j, r);
+  return PARLEY_OK;
+}
+
+int parley_judge_no_acceptable_log(parley_judge_t *j, parley_judge_result_t *r) {
+  if (r == NULL) return PARLEY_ERR_ARG;
+  uint8_t *settled_log = r->settled_log;
+  const size_t log_stride = r->log_stride;
+  memset(r, 0, sizeof(*r));
+  r->settled_log = settled_log;
+  r->log_stride = log_stride;
+  if (j->state != PARLEY_JUDGE_OPEN) return PARLEY_ERR_PRECONDITION;
+  j->state = PARLEY_JUDGE_VOID_SERVER_FAULT;
+  r->state = PARLEY_JUDGE_VOID_SERVER_FAULT;
+  r->server_slashed = 1u;
+  for (uint8_t p = 0u; p < j->n; p++) {
+    r->judged_k_last[p] = (j->pl[p].ack_sub_idx < j->pl[p].n_acks) ? j->pl[p].acks[j->pl[p].ack_sub_idx].chunk : 0u;
+  }
   if (r->settled_log != NULL) pj_write_empty_log(j, r);
   return PARLEY_OK;
 }

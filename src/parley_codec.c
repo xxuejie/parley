@@ -51,6 +51,7 @@ size_t parley_encode_params(const parley_config_t *cfg, uint8_t *out, size_t cap
   ok = ok && parley_writer_put_u8le(&w, cfg->num_players);
   ok = ok && parley_writer_put_u8le(&w, cfg->relay_inputs);
   ok = ok && parley_writer_put_u8le(&w, cfg->witness_on);
+  ok = ok && parley_writer_put_u8le(&w, cfg->inbox_inputs);
   ok = ok && parley_writer_put_u8le(&w, (uint8_t)cfg->settlement_mode);
   ok = ok && parley_writer_put_u8le(&w, (uint8_t)cfg->stall_publication);
   if (!ok || (w.off != PARLEY_PARAMS_SIZE)) return 0u;
@@ -80,6 +81,7 @@ int parley_decode_params(const uint8_t *in, size_t len, parley_config_t *cfg) {
       !parley_reader_get_u8le(&r, &c.num_players) ||
       !parley_reader_get_u8le(&r, &c.relay_inputs) ||
       !parley_reader_get_u8le(&r, &c.witness_on) ||
+      !parley_reader_get_u8le(&r, &c.inbox_inputs) ||
       !parley_reader_get_u8le(&r, &sm) ||
       !parley_reader_get_u8le(&r, &sp)) {
     return -1;
@@ -507,28 +509,8 @@ int parley_decode_ckpt_request(const uint8_t *in, size_t len, uint8_t *slot, uin
   return 0;
 }
 
-/* ============================================== Heartbeat / Challenge == */
-size_t parley_encode_heartbeat_body(uint8_t slot, const uint8_t session_id[32], uint32_t tick, uint8_t *out, size_t cap) {
-  uint8_t buf[1u + PARLEY_SESSION_ID_SIZE + 4u];
-  parley_writer_t w;
-  parley_writer_init(&w, buf, sizeof(buf));
-  const bool ok = parley_writer_put_u8le(&w, slot) && parley_writer_put_bytes(&w, session_id, PARLEY_SESSION_ID_SIZE) &&
-                  parley_writer_put_u32le(&w, tick);
-  if (!ok) return 0u;
-  return emit(out, cap, buf, w.off);
-}
+/* ==================================================== Challenge == */
 
-int parley_decode_heartbeat(const uint8_t *in, size_t len, uint8_t *slot, uint8_t session_id[32], uint32_t *tick,
-                            uint8_t sig[65]) {
-  if (len != PARLEY_HEARTBEAT_SIZE) return -1;
-  parley_reader_t r;
-  parley_reader_init(&r, in, len);
-  if (!parley_reader_get_u8le(&r, slot) || !parley_reader_get_bytes(&r, session_id, PARLEY_SESSION_ID_SIZE) ||
-      !parley_reader_get_u32le(&r, tick) || !parley_reader_get_bytes(&r, sig, PARLEY_SIG_SIZE)) {
-    return -1;
-  }
-  return 0;
-}
 
 size_t parley_encode_challenge_body(uint8_t slot, const uint8_t session_id[32], uint32_t k_acked, uint32_t snap_tick,
                                     const uint8_t snapshot[PARLEY_CHALLENGE_SNAP_SIZE], uint8_t *out, size_t cap) {

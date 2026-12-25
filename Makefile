@@ -63,7 +63,7 @@ VENDOR_TEST_OBJS := $(VENDOR_OBJS)
 
 .PHONY: all lib test test-msan sim trace-replay trace-replay-byz check-strip cbmc cbmc_regression fuzz eva wasm submodules \
         judge-cli judge-vectors judge-vectors-gen goldens swarm wasm-run cbmc-heavy \
-        clean clean-tla tla-fast tla tla-honest tla-byz-players tla-byz-server-none tla-byz-server tla-both-byz tla-sim
+        clean clean-tla tla-fast tla tla-honest tla-byz-players tla-byz-server-none tla-byz-server tla-byz-server-witness tla-both-byz tla-sim
 
 all: test check-strip
 
@@ -249,7 +249,8 @@ trace-replay: $(BUILD)/parley_sim spec/TraceValidate.tla scripts/trace_to_tla.py
 # frame_witness, fake_challenge)
 # forced on its first opportunity, alone and in combination. Format:
 #   name:seed:ticks:loss:byz_server:byz_players:p_hook:server_hook:max_server_ops:max_player_ops:witness:hook_every
-#   [:server_p]  (server_p: probability that a forced server hook fires per opportunity; default 1)
+#   [:server_p[:burst[:bad_replay]]]  (server_p: probability that a forced server hook fires per
+#   opportunity, default 1; burst: --burst P; bad_replay: --bad-replay SLOT)
 BYZ_REPLAYS = \
   forge:105:12:0.0:1:p2:byz_player_equivocate:byz_server_forge:2:2:0:0 \
   retro_drop:106:12:0.2:1:p2:byz_player_equivocate:byz_server_retro_drop:3:2:0:0 \
@@ -276,14 +277,15 @@ BYZ_REPLAYS = \
   censor_witness2:14:12:0.0:1:none:random:byz_server_live_censor:4:0:1:1 \
   censor_no_forfeit:59:12:0.0:1:none:random:byz_server_live_censor:8:0:1:1:0.55 \
   fake_challenge:7:12:0.0:0:p2:byz_player_fake_challenge:random:0:4:0:0 \
-  zk_coop:1:12:0.3:0:none:random:random:0:0:0:0 \
-  disputed_heartbeat:7:12:0.5:0:none:random:random:0:0:0:0
+  unacceptable_log:15:8:0.2:1:none:random:random:6:0:1:0 \
+  zk_coop:1:12:0.0:0:none:random:random:0:0:0:0:::0 \
+  lossy_healed:7:12:0.5:0:none:random:random:0:0:0:0
 # the Judge conformance vectors (tests/judge_vectors) are generated from these scenarios; their
 # .expected files are the verdicts TLC verified here
 JUDGE_VECTORS := \
   optimistic:1:12:0.0:0:none:random:random:0:0:1:0 \
-  zk_coop:1:12:0.3:0:none:random:random:0:0:0:0 \
-  disputed_heartbeat:7:12:0.5:0:none:random:random:0:0:0:0 \
+  zk_coop:1:12:0.0:0:none:random:random:0:0:0:0:::0 \
+  lossy_healed:7:12:0.5:0:none:random:random:0:0:0:0 \
   unilateral_frame:12:12:0.25:0:p2:byz_player_withhold_ack:random:0:3:1:0 \
   unilateral_withhold:111:12:0.0:0:p2:byz_player_withhold_ack:random:0:2:0:0 \
   fault_forge:105:12:0.0:1:p2:byz_player_equivocate:byz_server_forge:2:2:0:0 \
@@ -291,13 +293,16 @@ JUDGE_VECTORS := \
   fault_censor_witness:5:12:0.0:1:none:random:byz_server_live_censor:4:0:1:1 \
   fault_censor_no_forfeit:59:12:0.0:1:none:random:byz_server_live_censor:8:0:1:1:0.55 \
   fault_fake_challenge:7:12:0.0:0:p2:byz_player_fake_challenge:random:0:4:0:0 \
+  fault_no_acceptable_log:15:8:0.2:1:none:random:random:6:0:1:0 \
   timeout_void:8:8:0.0:1:none:none:byz_server_stall_forever:3:2:0:0
 trace-replay-byz: $(BUILD)/parley_sim spec/TraceValidate.tla scripts/trace_to_tla.py
 	@mkdir -p $(TRACES); fail=0; \
 	for r in $(BYZ_REPLAYS); do \
-	  IFS=: read -r name seed ticks loss bs bp ph sh ms mp wit hev sp <<<"$$r"; \
+	  IFS=: read -r name seed ticks loss bs bp ph sh ms mp wit hev sp br brp <<<"$$r"; \
 	  args="--seed $$seed --ticks $$ticks --loss $$loss --byz-server $$bs --max-server-ops $$ms --max-player-ops $$mp --witness $$wit --hook-every $$hev"; \
 	  [ -z "$$sp" ] || args="$$args --server-p $$sp"; \
+	  [ -z "$$br" ] || args="$$args --burst $$br"; \
+	  [ -z "$$brp" ] || args="$$args --bad-replay $$brp"; \
 	  [ "$$bp" = none ] || args="$$args --byz-players $$bp"; \
 	  [ "$$ph" = random ] || args="$$args --p-hook $$ph"; \
 	  [ "$$sh" = random ] || args="$$args --hook $$sh"; \
@@ -331,9 +336,11 @@ judge-cli: $(BUILD)/parley_judge_cli
 # `make trace-replay-byz` is what verifies their .expected files)
 judge-vectors-gen: $(BUILD)/parley_sim
 	@mkdir -p tests/judge_vectors; for r in $(JUDGE_VECTORS); do \
-	  IFS=: read -r name seed ticks loss bs bp ph sh ms mp wit hev sp <<<"$$r"; \
+	  IFS=: read -r name seed ticks loss bs bp ph sh ms mp wit hev sp br brp <<<"$$r"; \
 	  args="--seed $$seed --ticks $$ticks --loss $$loss --byz-server $$bs --max-server-ops $$ms --max-player-ops $$mp --witness $$wit --hook-every $$hev"; \
 	  [ -z "$$sp" ] || args="$$args --server-p $$sp"; \
+	  [ -z "$$br" ] || args="$$args --burst $$br"; \
+	  [ -z "$$brp" ] || args="$$args --bad-replay $$brp"; \
 	  [ "$$bp" = none ] || args="$$args --byz-players $$bp"; \
 	  [ "$$ph" = random ] || args="$$args --p-hook $$ph"; \
 	  [ "$$sh" = random ] || args="$$args --hook $$sh"; \

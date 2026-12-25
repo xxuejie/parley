@@ -8,7 +8,7 @@
  *   2. forged checkpoint (bit flip)    → client rejects (chain mismatch), no ack
  *   3. receipt contradiction           → server receipts tick X then says MISSING → client rejects
  *   4. ack withholding → stall → freeze → InboxAck via fetch_inbox → freeze lifted
- *   5. heartbeat precondition/behavior on a blackholed client
+ *   5. force inclusion: a blackholed client's inputs still reach the server through the inbox
  *   6. duplicate / out-of-order / unauthenticated packets are ignored (stutter)
  */
 #include <assert.h>
@@ -56,6 +56,7 @@ static parley_config_t base_cfg(parley_role_t role, uint8_t slot) {
   c.redundancy = 2u; c.cmd_bytes = 8u; c.max_cmd_bytes = 8u; c.max_window_bytes = 16u;
   c.protest_min = 1u; c.num_players = N; c.my_slot = slot; c.relay_inputs = 1u; c.witness_on = 0u;
   c.snapshot_every_ticks = K;
+  c.inbox_inputs = 1u; /* force inclusion */
   c.role = role; c.settlement_mode = PARLEY_SETTLEMENT_OPTIMISTIC; c.stall_publication = PARLEY_STALL_INBOX;
   return c;
 }
@@ -383,30 +384,38 @@ static void test_ack_withholding_stall_and_inbox_ack(void) {
   { uint8_t type; const uint8_t *msg; size_t n; assert(parley_decode_frame(parley_ring_at(&w.srv.ch->inbox_stall, 1u), w.srv.ch->inbox_stall.stride, &type, &msg, &n) != 0); }
 }
 
-static void test_blackholed_client_heartbeats(void) {
-  /* snapshots every tick so the blackholed client observes its MISSING ticks in time */
+static void test_blackholed_client_force_inclusion(void) {
+  /* client 1's datagrams never reach the server; with force inclusion every window it sends is
+   * also posted to the ordered inbox, and a server that honours the inbox takes it in: the
+   * tick is PRESENT, no forfeit machinery ever starts */
   world_t w; world_init(&w);
-  w.cfg.snapshot_every_ticks = 1u;
-  { int st; w.srv.ch = parley_channel_init(w.srv.mem.b, sizeof(w.srv.mem.b), &w.cfg, &w.g, w.ssec, NULL, NULL, &st); assert(w.srv.ch); }
-  for (uint8_t i = 0u; i < N; i++) { parley_config_t cc; assert(parley_config_from_genesis(&w.g, PARLEY_ROLE_CLIENT, i, &cc) == PARLEY_OK); int st; w.cli[i].ch = parley_channel_init(w.cli[i].mem.b, sizeof(w.cli[i].mem.b), &cc, &w.g, w.csec[i], NULL, NULL, &st); assert(w.cli[i].ch); }
   uint8_t hash[32] = {0};
   drain_tx(&w); deliver(&w, 0);
   w.drop_unreliable_to_srv = 1; w.blackholed_slot = 1;
-  tick_round(&w, 1u, hash, 0); /* client 1's input dropped: MISSING, consec=1 = D-1 */
-  /* DST synchrony obligation: before the server may process tick 2 (which would forfeit at D),
-   * the client has its tick-1 snapshot and a chance to heartbeat */
-  parley_channel_view_t v; parley_channel_inspect(w.cli[1].ch, &v);
-  assert(w.cli[1].ch->observed_consec_missing == 1u && w.cli[1].ch->last_snap_tick == 1u);
-  assert(parley_channel_send_heartbeat(w.cli[0].ch) == PARLEY_ERR_PRECONDITION); /* client 0 is PRESENT: no MISSING */
-  assert(parley_channel_send_heartbeat(w.cli[1].ch) == PARLEY_OK);
-  expect_event(w.cli[1].ch, PARLEY_EVENT_HEARTBEAT_POSTED, 1u, 1u);
-  assert(w.cli[1].ch->inbox_hb == 1u);
-  assert(parley_channel_send_heartbeat(w.cli[1].ch) == PARLEY_ERR_PRECONDITION); /* HasHeartbeatInWindow: not re-sent */
-  /* the server receives the heartbeat (no modeled effect) and records it */
+  /* push_input queues two frames: the datagram (unreliable) and the inbox post */
+  {
+    uint8_t to, pkt[1500]; parley_delivery_t cls; size_t len; int frames = 0;
+    assert(parley_channel_push_input(w.cli[1].ch, (const uint8_t *)"BBBBBBBB", 8u) == PARLEY_OK);
+    while (parley_channel_poll_tx(w.cli[1].ch, &to, &cls, pkt, sizeof(pkt), &len)) {
+      assert(to == PARLEY_SERVER_SLOT);
+      if (frames == 0) assert(cls == PARLEY_DELIVERY_UNRELIABLE);
+      else assert(cls == PARLEY_DELIVERY_INBOX);
+      assert(pkt[0] == PARLEY_MSG_INPUT_WINDOW);
+      frames++;
+    }
+    assert(frames == 2);
+  }
+  /* tick 2's window (covering ticks 1 and 2) goes through the router: the datagram is dropped,
+   * the inbox copy reaches the server and supplies both ticks */
+  assert(parley_channel_push_input(w.cli[1].ch, (const uint8_t *)"BBBBBBBB", 8u) == PARLEY_OK);
   drain_tx(&w); deliver(&w, 0);
-  assert(w.srv.ch->inbox_hb_view[1] == 1u);
-  /* a tampered heartbeat is dropped */
-  assert(parley_channel_send_heartbeat(w.cli[1].ch) == PARLEY_ERR_PRECONDITION);
+  assert(w.srv.ch->server_windows[1].len == 1u);
+  assert(parley_channel_advance_tick(w.srv.ch, hash, 0) == PARLEY_OK);
+  assert(parley_log_state(w.srv.ch, &w.srv.ch->canon_log, 1u, 1u) == PARLEY_LOG_PRESENT);
+  assert(parley_channel_advance_tick(w.srv.ch, hash, 0) == PARLEY_OK);
+  assert(parley_log_state(w.srv.ch, &w.srv.ch->canon_log, 1u, 2u) == PARLEY_LOG_PRESENT);
+  parley_channel_view_t v; parley_channel_inspect(w.srv.ch, &v);
+  assert(v.players[1].consec_missing == 0u && !v.players[1].stalled);
 }
 
 static void test_malformed_and_misrouted_packets_are_ignored(void) {
@@ -435,23 +444,13 @@ static void test_malformed_and_misrouted_packets_are_ignored(void) {
   assert(parley_channel_recv(w.srv.ch, 1u, PARLEY_DELIVERY_UNRELIABLE, pkt, len) == PARLEY_OK);
   assert(w.srv.ch->server_windows[1].len == 0u);
   /* valid InboxClaims from client 0 (signed with its key) are authenticated and cached:
-   * HEARTBEAT -> inbox_hb_view, STALL_CHALLENGE -> challenge_seen. (The challenge wire is
-   * body(41) || sig(65) == PARLEY_CHALLENGE_SIZE; it used to be 3 bytes too long, which made
-   * the server verify the signature over the wrong span and drop every challenge.) */
+   * STALL_CHALLENGE -> challenge_seen. (The challenge wire is body(41) || snapshot(128) || sig(65)
+   * == PARLEY_CHALLENGE_SIZE; it used to be 3 bytes too long, which made
+   * the server verify every challenge over the wrong span and silently drop them.) */
   {
-    uint8_t body[1u + PARLEY_SESSION_ID_SIZE + 8u + PARLEY_CHALLENGE_SNAP_SIZE], pkt2[1u + PARLEY_CHALLENGE_SIZE], sig[PARLEY_SIG_SIZE], dg[32];
+    uint8_t body[1u + PARLEY_SESSION_ID_SIZE + 8u + PARLEY_CHALLENGE_SNAP_SIZE], pkt2[1u + PARLEY_CHALLENGE_SIZE];
+    uint8_t sig[PARLEY_SIG_SIZE], dg[32];
     parley_keccak256_ctx_t cx; parley_hash32_t h;
-    const size_t bn = parley_encode_heartbeat_body(0u, w.g.session_id, 1u, body, sizeof(body));
-    assert(bn == 37u);
-    parley_keccak256_init(&cx); parley_keccak256_update(&cx, PARLEY_DOMAIN, PARLEY_DOMAIN_LEN);
-    parley_keccak256_update(&cx, "HEARTBEAT", 9u); parley_keccak256_update(&cx, body, bn); parley_keccak256_final(&cx, &h);
-    memcpy(dg, h.b, 32u);
-    assert(parley_sign(sig, w.csec[0], dg) == 0);
-    pkt2[0] = (uint8_t)PARLEY_MSG_HEARTBEAT;
-    memcpy(pkt2 + 1u, body, bn); memcpy(pkt2 + 1u + bn, sig, PARLEY_SIG_SIZE);
-    assert(1u + bn + PARLEY_SIG_SIZE == 1u + PARLEY_HEARTBEAT_SIZE);
-    assert(parley_channel_recv(w.srv.ch, 0u, PARLEY_DELIVERY_INBOX, pkt2, 1u + PARLEY_HEARTBEAT_SIZE) == PARLEY_OK);
-    assert(w.srv.ch->inbox_hb_view[0] == 1u);
     /* the challenge must carry the server-signed snapshot that justifies it: a zeroed one is a
      * bare claim (ignored), one signed by the server for tick 1 is recognised with its claim */
     uint8_t snap0[PARLEY_CHALLENGE_SNAP_SIZE] = {0u};
@@ -504,7 +503,7 @@ int main(void) {
   test_refused_record_then_stall_acks_real_checkpoint();
   test_receipt_contradiction_rejected();
   test_ack_withholding_stall_and_inbox_ack();
-  test_blackholed_client_heartbeats();
+  test_blackholed_client_force_inclusion();
   test_malformed_and_misrouted_packets_are_ignored();
   printf("test_match: OK\n");
   return 0;

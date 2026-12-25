@@ -97,8 +97,10 @@ void sim_case_build(sim_case_t *cs, const sim_case_inputs_t *in) {
     e->inbox.stall_len = in->inbox->stall_len[p];
     e->inbox.ack = in->inbox->has_ack[p] ? in->inbox->ack[p] : NULL;
     e->inbox.ack_len = in->inbox->ack_len[p];
-    e->inbox.heartbeat = in->inbox->has_hb[p] ? in->inbox->hb[p] : NULL;
-    e->inbox.heartbeat_len = in->inbox->hb_len[p];
+    e->posted_windows = in->inbox->posted_ref[p];
+    e->posted_lens = in->inbox->posted_len[p];
+    e->posted_ticks = in->inbox->posted_tick[p];
+    e->n_posted = in->inbox->n_posted[p];
     e->inbox.challenge = in->inbox->has_challenge[p] ? in->inbox->challenge[p] : NULL;
     e->inbox.challenge_len = in->inbox->challenge_len[p];
   }
@@ -147,7 +149,7 @@ void sim_case_write(FILE *f, const parley_genesis_t *g, const parley_judge_case_
     }
     if (e->inbox.stall != NULL) { fprintf(f, "stall p%u ", p + 1u); whex(f, e->inbox.stall, e->inbox.stall_len); fputc('\n', f); }
     if (e->inbox.ack != NULL) { fprintf(f, "iack p%u ", p + 1u); whex(f, e->inbox.ack, e->inbox.ack_len); fputc('\n', f); }
-    if (e->inbox.heartbeat != NULL) { fprintf(f, "hb p%u ", p + 1u); whex(f, e->inbox.heartbeat, e->inbox.heartbeat_len); fputc('\n', f); }
+    for (uint8_t i = 0u; i < e->n_posted; i++) { fprintf(f, "input p%u %u ", p + 1u, e->posted_ticks[i]); whex(f, e->posted_windows[i], e->posted_lens[i]); fputc('\n', f); }
     if (e->inbox.challenge != NULL) { fprintf(f, "chal p%u ", p + 1u); whex(f, e->inbox.challenge, e->inbox.challenge_len); fputc('\n', f); }
     fprintf(f, "order p%u %s\n", p + 1u, order_name(e->inbox.order));
     if (e->witness_bits != NULL) { fprintf(f, "witness p%u ", p + 1u); whex(f, e->witness_bits, bb); fputc('\n', f); }

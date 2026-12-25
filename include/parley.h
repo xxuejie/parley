@@ -51,7 +51,7 @@ extern "C" {
 typedef enum parley_msg_type {
   PARLEY_MSG_SESSION_OPEN = 0x01, PARLEY_MSG_SESSION_JOIN = 0x02, PARLEY_MSG_INPUT_WINDOW = 0x03,
   PARLEY_MSG_SNAPSHOT = 0x04,     PARLEY_MSG_CHECKPOINT = 0x05,    PARLEY_MSG_ACK = 0x06,
-  PARLEY_MSG_STALL = 0x07,        PARLEY_MSG_CKPT_REQUEST = 0x08, PARLEY_MSG_HEARTBEAT = 0x09,
+  PARLEY_MSG_STALL = 0x07,        PARLEY_MSG_CKPT_REQUEST = 0x08, PARLEY_MSG_RESERVED_09 = 0x09, /* was HEARTBEAT: liveness is by force inclusion */
   PARLEY_MSG_CHALLENGE = 0x0A
 } parley_msg_type_t;
 
@@ -81,7 +81,7 @@ typedef enum parley_role {
 typedef enum parley_delivery {
   PARLEY_DELIVERY_UNRELIABLE = 0, /* Channel 2: InputWindowPacket, SnapshotPacket, relayed inputs */
   PARLEY_DELIVERY_RELIABLE = 1,   /* Channel 0: SessionOpen/Join, Checkpoint, CheckpointAck, CheckpointRequest, CheckpointStall */
-  PARLEY_DELIVERY_INBOX = 2       /* ordered inbox: InboxAck, HEARTBEAT, STALL_CHALLENGE, stall publications */
+  PARLEY_DELIVERY_INBOX = 2       /* ordered inbox: InboxAck, STALL_CHALLENGE, stall publications, InputWindowPackets (force inclusion) */
 } parley_delivery_t;
 
 typedef enum parley_settlement_mode {
@@ -128,6 +128,7 @@ typedef struct parley_config {
   uint8_t my_slot;                  /* this instance's slot (client); ignored for server */
   uint8_t relay_inputs;             /* server relays accepted windows to all players */
   uint8_t witness_on;               /* Tier-3 witness mirroring enabled */
+  uint8_t inbox_inputs;             /* force inclusion: every window is also posted to the ordered inbox (needs a stall publication mode) */
   parley_role_t role;
   parley_settlement_mode_t settlement_mode;
   parley_stall_publication_t stall_publication;
@@ -166,7 +167,6 @@ typedef enum parley_event_kind {
   PARLEY_EVENT_ACK_SENT,                 /* client: b=flags (bit0 PROTEST, bit1 HAS_STATE_HASH) */
   PARLEY_EVENT_ACK_MIRRORED,             /* client: existing ack mirrored to inbox (a=chunk) */
   PARLEY_EVENT_STALL_CHALLENGE_POSTED,   /* client: a=k_acked */
-  PARLEY_EVENT_HEARTBEAT_POSTED,         /* client: a=tick */
   PARLEY_EVENT_CHECKPOINT_CONSUMED,      /* server: ack received for a=chunk from slot */
   PARLEY_EVENT_STALL_PUBLISHED,          /* server: stall for slot, a=k_due */
   PARLEY_EVENT_TICK_ADVANCED,            /* server: a=tick */
@@ -241,9 +241,6 @@ int parley_channel_publish_stall(parley_channel_t *ch, uint8_t slot);
 /* ---------------------------------------------------------- client actions */
 /* PlayerSendInput: the local input for tick = next unsent tick (host-paced). */
 int parley_channel_push_input(parley_channel_t *ch, const uint8_t *cmd, size_t len);
-/* PlayerSendHeartbeat: Tier-2 liveness claim; only fires when consec_missing >= D-1 and
- * the client is actively sending. */
-int parley_channel_send_heartbeat(parley_channel_t *ch);
 /* PlayerFetchInbox: answer a CheckpointStall delivered to this client — mirror an already
  * signed CheckpointAck(k >= k_due) to the inbox, or verify the embedded checkpoint and post
  * a fresh InboxAck (rejecting a forged one). PARLEY_ERR_PRECONDITION when nothing is pending. */
@@ -252,7 +249,7 @@ int parley_channel_fetch_inbox(parley_channel_t *ch);
 /* ------------------------------------------------------------------- I/O -- */
 /* One call == one receive action (NetDeliverWin / PlayerRecvSnap / PlayerRecvCkpt /
  * ServerRecvAck / ServerRecvInboxAck), or a pure delivery with no modeled effect (STALL to
- * a client, HEARTBEAT/CHALLENGE/JOIN to a server). Malformed, unauthenticated, or
+ * a client, CHALLENGE/JOIN to a server). Malformed, unauthenticated, or
  * out-of-order packets are dropped silently (PARLEY_OK, no event). */
 int parley_channel_recv(parley_channel_t *ch, uint8_t from_slot, parley_delivery_t delivery,
                         const uint8_t *pkt, size_t len);

@@ -26,7 +26,7 @@
  *   receipted[me]                               receipted_bits          C
  *   ckpts_recv[me], issued_acks[me]             ckpts_recv[] ring, issued_acks[] ring  C
  *   inbox_stall[p]                              inbox_stall[]           S: published-per-player view; C: latest received
- *   inbox_order[me], inbox_hb[me]               inbox_order, inbox_hb  C
+ *   inbox_order[me]                             inbox_order  C
  *   inbox_ack[p]                                inbox_ack[]             S: latest ack polled from inbox; C: latest posted
 *   witness_ticks[me]                           (witness infra; the DST composes it)
  *   net, settled, judge_state, ...              host / parley_judge
@@ -95,7 +95,6 @@ struct parley_channel {
   uint32_t equiv_tick[PARLEY_MAX_PLAYERS];
   uint8_t *equiv_ev[PARLEY_MAX_PLAYERS][2];  /* the two conflicting signed windows (evidence for the Judge) */
   uint16_t equiv_ev_len[PARLEY_MAX_PLAYERS][2];
-  uint32_t inbox_hb_view[PARLEY_MAX_PLAYERS]; /* latest heartbeat tick claimed by p (server cache, unmodeled) */
   uint32_t chal_k, chal_tick;                 /* client: the STALL_CHALLENGE it posted (claimed chunk, snapshot tick) */
   uint8_t challenge_seen[PARLEY_MAX_PLAYERS];  /* a STALL_CHALLENGE from p was verified (server cache, unmodeled) */
   uint32_t challenge_k[PARLEY_MAX_PLAYERS];    /* ... claiming chunk k, with a snapshot of this tick attached */
@@ -115,7 +114,6 @@ struct parley_channel {
   parley_ack_t issued_acks[PARLEY_ACK_RING];
   uint8_t issued_acks_len;
   uint8_t inbox_order;               /* parley_inbox_order_t */
-  uint32_t inbox_hb;                 /* inbox_hb[me] */
   uint8_t *cum_present;              /* max_ticks bits: PRESENT per verified checkpoints (chunks 1..k_acked) */
   uint32_t last_snap_tick;           /* newest verified snapshot tick (client's view of server_tick) */
   uint32_t observed_consec_missing;  /* consec_missing[me] as of last_snap_tick (clear bits ending at ack_tick) */

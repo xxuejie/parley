@@ -13,7 +13,7 @@
  * as the multiset of messages the spec still holds, `q[]` as the physical FIFO it will
  * actually deliver from, and treats the channels' tx queues as "staged" (already in net).
  * Only data messages are net records: WIN, SNAP, CKPT_MSG and direct ACK. Inbox traffic
- * (STALL, InboxAck, HEARTBEAT, CHALLENGE) and pre-tick JOIN are modeled as state changes
+ * (STALL, InboxAck, CHALLENGE, posted inputs) and pre-tick JOIN are modeled as state changes
  * inside the sending action, never as net messages.
  */
 #ifndef SIM_PARLEY_TRACE_H
@@ -39,6 +39,7 @@ typedef struct {
   uint16_t len;
   uint8_t pkt[1500]; /* framed [type][message] */
   uint32_t deliver_at; /* host network: the round (tick) from which the packet may be delivered */
+  uint8_t drop_pending; /* staged inside a composed input step: dropped (NetDrop) after the step's own line */
   uint8_t ghost;  /* a retransmission the recipient already holds: discarded by the host, never
                    * delivered, absent from the spec's net (spec retxCkpts omits it) */
 } sim_msg_t;
@@ -84,7 +85,8 @@ typedef struct {
   uint8_t receipted[SIM_MAX_PLAYERS][SIM_BITMAP_BYTES]; /* server_receipted[p] */
   uint8_t excused[SIM_MAX_PLAYERS][SIM_BITMAP_BYTES];   /* excused_ticks[p] (fixed at freeze time) */
   uint8_t witness[SIM_MAX_PLAYERS][SIM_BITMAP_BYTES];   /* witness_ticks[p] (on-time witnessed) */
-  uint32_t inbox_hb[SIM_MAX_PLAYERS];                     /* spec inbox_hb[p], tracked as state: server_tick when p posts a heartbeat/InboxAck while the match is live, 0 from the advance that makes p's new entry PRESENT */
+  uint8_t snap_hold[SIM_MAX_PLAYERS];                      /* spec snap_hold[p]: a Byzantine server stopped sending snapshots to p (--hook byz_server_withhold_snap) */
+  uint8_t inbox_mute[SIM_MAX_PLAYERS];                     /* spec inbox_mute[p]: a censoring server leaves p's posted inputs pending */
   uint8_t connected[SIM_MAX_PLAYERS];
   uint8_t withheld[SIM_MAX_PLAYERS];                   /* spec withheld[p]: a checkpoint was withheld from p */
   uint8_t server_gone;
@@ -99,7 +101,7 @@ typedef struct {
    * delay_ack rounds after being staged; windows are lost i.i.d. with `loss` or, in a
    * Gilbert-Elliott burst, with probability 1 (the burst state flips with `burst` per round
    * and lasts ~2 rounds); snapshots are lost with `snap_loss` except when the recipient's
-   * consec_missing is D-1 (the client must observe that tick to heartbeat: the spec's inbox
+   * consec_missing is D-1 (the snapshot it needs to see its inputs arrive: the spec's inbox
    * synchrony assumption). Snapshots, inbox posts and joins are delivered in the round they
    * are staged: a later snapshot would hide the D-1 tick, and a late window is expired anyway. */
   uint8_t delay_ack;
@@ -112,6 +114,7 @@ typedef struct {
   const sim_msg_t *delivering; /* the message being consumed by recv when the sink fires */
   int sink_fired;
   int suppress_sink;         /* a composed step (witness_send) emits its own state line */
+  int defer_drops;           /* inside the composed input step: roll datagram loss now, apply it after the line */
   char last_action[32];      /* the spec action name of the last traced step */
   const sim_ckpt_rec_t *cur_ack_rec; /* set while rendering an ack: the checkpoint it commits to */
   /* the Judge (host side): the ordered inbox board, the judge instance, and the result of

@@ -12,7 +12,7 @@
  *                       issued_ckpts (via the view's issued records), best_ack, equiv_proven,
  *                       inbox_stall (the server's published-stall slots)
  *   client channels  -> sent, send_tick, k_acked, receipted, ckpts_recv, protested,
- *                       issued_acks, inbox_order, inbox_ack, inbox_hb
+ *                       issued_acks, inbox_order, inbox_ack, inbox_inputs, snap_hold, inbox_mute
  *   DST view         -> server_receipted (union at snapshot emission), excused_ticks
  *                       (fixed at freeze time from the client's inbox state), witness_ticks,
  *                       connected, true_hash (the simulation's "TrueHash")
@@ -334,6 +334,38 @@ static void render_one_net_msg(sb_t *sb, sim_world_t *w, const sim_msg_t *m) {
 }
 
 typedef struct { char **items; size_t n; } seen_t;
+/* the last tick a framed InputWindowPacket covers (base + count - 1); 0 if malformed */
+static int posted_last_tick(sim_world_t *w, const uint8_t *framed, size_t len, uint32_t *last) {
+  uint8_t type, sig[PARLEY_SIG_SIZE];
+  const uint8_t *msg;
+  size_t n;
+  parley_input_window_t iw;
+  if ((parley_decode_frame(framed, len, &type, &msg, &n) != 0) || (type != PARLEY_MSG_INPUT_WINDOW)) return 0;
+  if (parley_decode_input_window(msg, n, w->g.session_id, &iw, sig) != 0) return 0;
+  *last = iw.base_tick + iw.count - 1u;
+  return 1;
+}
+
+/* emit a record once (set semantics), growing the seen list (cap items) as needed */
+static void add_seen(seen_t *seen, size_t *cap, const char *rec, FILE *f) {
+  for (size_t j = 0u; j < seen->n; j++) {
+    if (strcmp(seen->items[j], rec) == 0) return;
+  }
+  if (seen->n >= *cap) {
+    *cap = (seen->n + 1u) * 2u;
+    seen->items = (char **)realloc(seen->items, *cap * sizeof(char *));
+    if (seen->items == NULL) sim_abort("oom");
+  }
+  {
+    const size_t n = strlen(rec) + 1u;
+    seen->items[seen->n] = (char *)malloc(n);
+    if (seen->items[seen->n] == NULL) sim_abort("oom");
+    memcpy(seen->items[seen->n], rec, n);
+  }
+  fputs(seen->n ? "," : "", f);
+  fputs(rec, f);
+  seen->n++;
+}
 
 static void net_add(seen_t *seen, sim_world_t *w, FILE *f, const sim_msg_t *m, const char *action, const parley_ack_msg_t *ak) {
   if (!sim_msg_is_net(m) || msg_purged_by_action(w, action, m, ak)) return;
@@ -411,6 +443,8 @@ static void write_net(sim_world_t *w, FILE *f, const char *action) {
       tmp.len = (uint16_t)((uint16_t)e[2] | ((uint16_t)e[3] << 8));
       memcpy(tmp.pkt, e + 4u, tmp.len);
       if (sim_msg_is_ghost(w, &tmp)) continue; /* spec retxCkpts leaves it out of net */
+      /* ByzServerWithholdSnap: a snapshot to a held player is never sent (stage_tx_pkt drops it) */
+      if ((tmp.pkt[0] == PARLEY_MSG_SNAPSHOT) && (tmp.to < SIM_MAX_PLAYERS) && w->snap_hold[tmp.to]) continue;
       /* spec retxCkpts(p) is empty once withheld[p]: a retransmission (tick < server tick) to a
        * withheld player never enters net either (stage_tx_pkt drops it; the tx scan must agree) */
       if ((tmp.cls == PARLEY_DELIVERY_RELIABLE) && (tmp.pkt[0] == PARLEY_MSG_CHECKPOINT) && (tmp.to < SIM_MAX_PLAYERS) && (w->suppress_ckpt[tmp.to] != 0u)) {
@@ -646,10 +680,42 @@ void sim_trace_emit(sim_world_t *w, const char *action) {
     fprintf(f, "%s\"%s\":", p ? "," : "", sim_player_name(p));
     write_ack_or_none(f, w, &w->cli[p]->inbox_ack[p]);
   }
-  /* inbox_hb[p]: tracked as state in the sink (posted heartbeat = server tick; reset by the
-   * advance that makes p's new entry PRESENT), never re-derived from the canonical log */
-  fputs("},\"inbox_hb\":{", f);
-  for (uint8_t p = 0u; p < N; p++) fprintf(f, "%s\"%s\":%u", p ? "," : "", sim_player_name(p), w->inbox_hb[p]);
+  /* inbox_inputs[p]: the windows p posted to the inbox IN TIME (spec: posted before the tick
+   * they were sent for was processed; a late post is no evidence and is not kept), as plain
+   * windows. Source: the board, plus a post still in the client's tx ring (staged at the next
+   * drain) -- the post is made in the step that sends the window. */
+  fputs("},\"inbox_inputs\":{", f);
+  for (uint8_t p = 0u; p < N; p++) {
+    fprintf(f, "%s\"%s\":{\"set\":[", p ? "," : "", sim_player_name(p));
+    seen_t seen = {0};
+    seen.items = (char **)calloc(w->inbox->n_posted[p] + 8u, sizeof(char *));
+    if (seen.items == NULL) sim_abort("oom");
+    size_t cap = w->inbox->n_posted[p] + 8u;
+    for (uint8_t i = 0u; i < w->inbox->n_posted[p]; i++) {
+      uint32_t last_tick;
+      if (!posted_last_tick(w, w->inbox->posted[p][i], w->inbox->posted_len[p][i], &last_tick) || (w->inbox->posted_tick[p][i] >= last_tick)) continue; /* late */
+      sb_t sb = {0};
+      render_win(&sb, w, w->inbox->posted[p][i], w->inbox->posted_len[p][i]);
+      add_seen(&seen, &cap, sb.buf, f);
+      free(sb.buf);
+    }
+    {
+      const parley_ring_t *r = &w->cli[p]->tx;
+      for (uint16_t i = 0u; i < r->len; i++) {
+        const uint8_t *e = parley_ring_at(r, (uint16_t)((r->head + i) % r->cap));
+        uint32_t last_tick;
+        if ((e[0] != PARLEY_SERVER_SLOT) || (e[1] != PARLEY_DELIVERY_INBOX) || (e[4] != PARLEY_MSG_INPUT_WINDOW)) continue;
+        if (!posted_last_tick(w, e + 4u, (size_t)((uint16_t)e[2] | ((uint16_t)e[3] << 8)), &last_tick) || (srv->server_tick >= last_tick)) continue; /* late */
+        sb_t sb = {0};
+        render_win(&sb, w, e + 4u, (size_t)((uint16_t)e[2] | ((uint16_t)e[3] << 8)));
+        add_seen(&seen, &cap, sb.buf, f);
+        free(sb.buf);
+      }
+    }
+    for (size_t i = 0u; i < seen.n; i++) free(seen.items[i]);
+    free(seen.items);
+    fputs("]}", f);
+  }
   fputs("},\"witness_ticks\":{", f);
   for (uint8_t p = 0u; p < N; p++) {
     fprintf(f, "%s\"%s\":", p ? "," : "", sim_player_name(p));
@@ -696,6 +762,10 @@ void sim_trace_emit(sim_world_t *w, const char *action) {
   for (uint8_t p = 0u; p < N; p++) fprintf(f, "%s\"%s\":%u", p ? "," : "", sim_player_name(p), w->jres.judged_k_last[p]);
   fprintf(f, "},\"server_slashed\":%s,\"withheld\":{", w->jres.server_slashed ? "true" : "false");
   for (uint8_t p = 0u; p < N; p++) fprintf(f, "%s\"%s\":%s", p ? "," : "", sim_player_name(p), w->withheld[p] ? "true" : "false");
+  fputs("},\"snap_hold\":{", f);
+  for (uint8_t p = 0u; p < N; p++) fprintf(f, "%s\"%s\":%s", p ? "," : "", sim_player_name(p), w->snap_hold[p] ? "true" : "false");
+  fputs("},\"inbox_mute\":{", f);
+  for (uint8_t p = 0u; p < N; p++) fprintf(f, "%s\"%s\":%s", p ? "," : "", sim_player_name(p), w->inbox_mute[p] ? "true" : "false");
   fprintf(f, "},\"byz_ops\":%u,\"byz_p_ops\":%u}}\n", w->byz_ops, w->byz_p_ops);
   w->steps++;
 }
@@ -774,24 +844,10 @@ void sim_trace_sink(void *ctx, const void *obj, const char *action, const char *
   w->sink_fired = 1;
   snprintf(w->last_action, sizeof(w->last_action), "%s", action);
   if (strcmp(action, "Init") == 0) return; /* the harness emits the whole-system Init state itself */
-  /* inbox_hb' = server_tick (PlayerSendHeartbeat) / MAX2(@, server_tick) when an InboxAck is
-   * posted while the match is live (PlayerFetchInbox): recorded at the posting event, where
-   * the harness knows the true server tick */
-  if (((strcmp(action, "PlayerSendHeartbeat") == 0) ||
-       ((strcmp(action, "PlayerFetchInbox") == 0) && ch->inbox_ack[ch->cfg.my_slot].valid)) && !w->srv->match_over) {
-    const uint8_t p = ch->cfg.my_slot;
-    if ((p < SIM_MAX_PLAYERS) && (w->inbox_hb[p] < w->srv->server_tick)) w->inbox_hb[p] = w->srv->server_tick; /* MAX2(@, server_tick) */
-  }
   if (strcmp(action, "ServerAdvanceTick") == 0) {
     const parley_channel_t *srv = (const parley_channel_t *)ch;
     const uint32_t t = srv->server_tick;
     sim_register_issued(w, srv);
-    /* inbox_hb'[p] = IF newConsec[p] = 0 THEN 0 ELSE @: a heartbeat from before a PRESENT tick
-     * never counts toward a later silence window (state, not a function of the log: a
-     * retro-active drop must not resurrect it) */
-    for (uint8_t p = 0u; p < w->cfg.num_players; p++) {
-      if (srv->consec_missing[p] == 0u) w->inbox_hb[p] = 0u;
-    }
     /* snapshots emitted at this tick: cadence or frozen (spec snapMsgs) */
     for (uint8_t p = 0u; p < w->cfg.num_players; p++) {
       if (((t % w->cfg.snapshot_every_ticks) == 0u) || srv->stalled[p]) {
