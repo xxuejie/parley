@@ -24,7 +24,7 @@ import os
 
 VARS = ("server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, "
         "stalled, server_windows, used_windows, server_receipted, issued_ckpts, best_ack, "
-        "server_gone, sent, send_tick, k_acked, connected, receipted, last_snap, ckpts_recv, protested, "
+        "server_gone, sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested, "
         "issued_acks, equiv_proven, net, inbox_stall, inbox_order, inbox_chal, inbox_ack, inbox_hb, "
         "witness_ticks, excused_ticks, judge_state, settled, settled_forfeit, tail_judged, "
         "judged_k_last, server_slashed, withheld, byz_ops, byz_p_ops").split(", ")

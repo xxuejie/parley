@@ -797,6 +797,21 @@ static void test_witness_censorship_without_forfeit(void) {
   world_free(w); world_free(w1); world_free(w2);
 }
 
+/* PROTEST is sticky (spec MakePlayerAck): p0's inputs were dropped in chunk 1 and chunk 3 but the
+ * final chunk is clean, and the final ack still carries PROTEST, so the close is ZK_COOP, never
+ * OPTIMISTIC: a player that saw its inputs vanish does not vouch for the final state. */
+static void test_protest_sticky(void) {
+  parley_judge_result_t r;
+  world_t *w = world_init_dw(2u, 0);
+  censored_match_no_forfeit(w);
+  const parley_channel_t *c0 = w->cli[0].ch;
+  assert(c0->protested == 1u);
+  assert((c0->issued_acks[c0->issued_acks_len - 1u].flags & PARLEY_ACK_FLAG_PROTEST) != 0u); /* the final ack protests */
+  assert(settle(w, NULL, 0u, &r) == PARLEY_OK && r.reject == PARLEY_JUDGE_REJ_NONE);
+  assert(r.state == PARLEY_JUDGE_SETTLED_ZK_COOP && !r.server_slashed);
+  world_free(w);
+}
+
 static void test_timeout_void(void) {
   world_t *w = world_init();
   parley_judge_result_t r;
@@ -846,6 +861,8 @@ int main(void) {
   printf("  heartbeat in window -> DISPUTED: OK\n");
   test_witness_slash();
   test_witness_censorship_without_forfeit();
+  test_protest_sticky();
+  printf("  PROTEST is sticky: censored early chunks close ZK_COOP, not OPTIMISTIC: OK\n");
   printf("  witnessed censorship without forfeit -> SLASH; below M / equivocated -> stands: OK\n");
   printf("  witness: unexcused witnessed MISSING -> SLASH, excused -> stands: OK\n");
   test_timeout_void();

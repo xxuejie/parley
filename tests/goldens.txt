@@ -2,10 +2,12 @@
 #   name  expected-judge-state  parley_sim arguments
 # `make goldens` runs each with --expect on the verdict and replays the trace against the spec
 # with TLC. The network model is the host's (--loss / --snap-loss / --burst / --delay-ack); the
-# verdict is the Judge's. A Byzantine server that never posts the stall it is forced to build is
+# verdict is the Judge's. PROTEST is sticky (spec MakePlayerAck): a lossy honest match closes
+# ZK_COOP, never OPTIMISTIC.
+# A Byzantine server that never posts the stall it is forced to build is
 # --byz-no-stall 1; a client whose local replay disagrees with the server's state_hash is --bad-replay.
-clean_lossy               SETTLED_OPTIMISTIC    --seed 7 --ticks 12 --loss 0.03 --snap-loss 0.03
-clean_lossy_delayed       SETTLED_OPTIMISTIC    --seed 3 --ticks 12 --loss 0.03 --snap-loss 0.05 --delay-ack 1
+clean_lossy               SETTLED_ZK_COOP       --seed 7 --ticks 12 --loss 0.03 --snap-loss 0.03
+clean_lossy_delayed       SETTLED_ZK_COOP       --seed 3 --ticks 12 --loss 0.03 --snap-loss 0.05 --delay-ack 1
 forgery                   VOID_SERVER_FAULT     --seed 105 --ticks 12 --loss 0.0 --byz-server 1 --byz-players p2 --p-hook byz_player_equivocate --hook byz_server_forge --max-server-ops 2 --max-player-ops 2
 retro_drop                VOID_SERVER_FAULT     --seed 106 --ticks 12 --loss 0.2 --byz-server 1 --byz-players p2 --p-hook byz_player_equivocate --hook byz_server_retro_drop --max-server-ops 3 --max-player-ops 2
 equivocation              VOID_SERVER_FAULT     --seed 107 --ticks 12 --loss 0.0 --byz-server 1 --hook byz_server_equivocate --max-server-ops 1
@@ -17,7 +19,7 @@ player_equivocation       SETTLED_OPTIMISTIC    --seed 3 --ticks 12 --loss 0.25 
 server_stall              VOID_TIMEOUT          --seed 8 --ticks 8 --loss 0.0 --byz-server 1 --hook byz_server_stall_forever --max-server-ops 3
 censorship_witness        VOID_SERVER_FAULT     --seed 5 --ticks 12 --loss 0.0 --witness 1 --byz-server 1 --hook byz_server_live_censor --hook-every 1 --max-server-ops 4
 censorship_no_forfeit     VOID_SERVER_FAULT     --seed 59 --ticks 12 --loss 0.0 --witness 1 --byz-server 1 --hook byz_server_live_censor --hook-every 1 --server-p 0.55 --max-server-ops 8
-fake_challenge           SETTLED_UNILATERAL    --seed 2 --ticks 12 --loss 0.0 --byz-players p2 --p-hook byz_player_fake_challenge --max-player-ops 4
+fake_challenge           SETTLED_UNILATERAL    --seed 7 --ticks 12 --loss 0.0 --byz-players p2 --p-hook byz_player_fake_challenge --max-player-ops 4
 ckpt_withholding          VOID_SERVER_FAULT     --seed 101 --ticks 12 --loss 0.0 --byz-server 1 --hook byz_server_withhold_ckpt --byz-no-stall 1 --max-server-ops 1
 legitimate_stall          SETTLED_OPTIMISTIC    --seed 1 --ticks 12 --loss 0.0 --delay-ack 1
 legitimate_stall_long     SETTLED_OPTIMISTIC    --seed 3 --ticks 12 --loss 0.0 --delay-ack 2

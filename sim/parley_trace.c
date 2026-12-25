@@ -309,7 +309,7 @@ static int msg_purged_by_action(sim_world_t *w, const char *action, const sim_ms
     if ((parley_decode_frame(m->pkt, m->len, &type, &msg, &n) == 0) && (parley_decode_ack(msg, n, &ax, sig) == 0) && (ax.chunk <= w->srv->k_last[m->from])) return 1;
   }
   /* PlayerRecvSnap: net' = net \ {m ∈ net : SNAP ∧ to = p ∧ tick ≤ s.tick} (in-order delivery makes this a no-op) */
-  if ((strcmp(action, "PlayerRecvSnap") == 0) && (m->pkt[0] == PARLEY_MSG_SNAPSHOT) && (w->delivering != NULL)) {
+  if (((strcmp(action, "PlayerRecvSnap") == 0) || (strcmp(action, "ByzPlayerFakeChallenge") == 0)) && (m->pkt[0] == PARLEY_MSG_SNAPSHOT) && (w->delivering != NULL)) {
     parley_snapshot_t s, d;
     uint8_t s1[PARLEY_SIG_SIZE], s2[PARLEY_SIG_SIZE];
     uint8_t type;
@@ -564,8 +564,6 @@ void sim_trace_emit(sim_world_t *w, const char *action) {
   for (uint8_t p = 0u; p < N; p++) fprintf(f, "%s\"%s\":%u", p ? "," : "", sim_player_name(p), w->cli[p]->k_acked);
   fputs("},\"connected\":{", f);
   for (uint8_t p = 0u; p < N; p++) fprintf(f, "%s\"%s\":%s", p ? "," : "", sim_player_name(p), w->connected[p] ? "true" : "false");
-  fputs("},\"last_snap\":{", f);
-  for (uint8_t p = 0u; p < N; p++) fprintf(f, "%s\"%s\":%u", p ? "," : "", sim_player_name(p), w->cli[p]->last_snap_tick);
   fputs("},\"receipted\":{", f);
   for (uint8_t p = 0u; p < N; p++) {
     fprintf(f, "%s\"%s\":", p ? "," : "", sim_player_name(p));
@@ -783,20 +781,6 @@ void sim_trace_sink(void *ctx, const void *obj, const char *action, const char *
        ((strcmp(action, "PlayerFetchInbox") == 0) && ch->inbox_ack[ch->cfg.my_slot].valid)) && !w->srv->match_over) {
     const uint8_t p = ch->cfg.my_slot;
     if ((p < SIM_MAX_PLAYERS) && (w->inbox_hb[p] < w->srv->server_tick)) w->inbox_hb[p] = w->srv->server_tick; /* MAX2(@, server_tick) */
-  }
-  if (strcmp(action, "PlayerRecvSnap") == 0) {
-    /* last_snap'[p] = MAX2(@, s.tick): remember the snapshot itself (payload stripped) so a
-     * Byzantine player's fake challenge can attach the newest one it really received */
-    uint8_t type, sig[PARLEY_SIG_SIZE];
-    const uint8_t *msg;
-    size_t n;
-    parley_snapshot_t sn;
-    if ((w->delivering != NULL) && (parley_decode_frame(w->delivering->pkt, w->delivering->len, &type, &msg, &n) == 0) && (type == PARLEY_MSG_SNAPSHOT) &&
-        (parley_decode_snapshot(msg, n, w->g.session_id, &sn, sig) == 0)) {
-      const uint8_t p = ch->cfg.my_slot;
-      sn.payload_len = 0u;
-      if ((p < SIM_MAX_PLAYERS) && (parley_encode_snapshot(&sn, sig, w->last_snap_msg[p], PARLEY_CHALLENGE_SNAP_SIZE) == PARLEY_CHALLENGE_SNAP_SIZE)) w->last_snap_len[p] = PARLEY_CHALLENGE_SNAP_SIZE;
-    }
   }
   if (strcmp(action, "ServerAdvanceTick") == 0) {
     const parley_channel_t *srv = (const parley_channel_t *)ch;

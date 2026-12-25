@@ -732,7 +732,8 @@ static void ckpt_verify_for_me(const parley_channel_t *ch, const parley_checkpoi
     return;
   }
   memcpy(r->commit, expected, 32u);
-  /* PROTEST: MISSING-but-sent ticks in this chunk >= protest_min */
+  /* PROTEST: MISSING-but-sent ticks in this chunk >= protest_min, and sticky (spec MakePlayerAck:
+   * protested[p] \/ ...): a player that protested once never acks cleanly again */
   {
     uint32_t missing_sent = 0u;
     for (uint32_t i = 0u; (i < K_(ch)) && (i < 64u) && (t_start + i <= c->tick); i++) {
@@ -741,7 +742,7 @@ static void ckpt_verify_for_me(const parley_channel_t *ch, const parley_checkpoi
         if (e[0] == PARLEY_LOG_PRESENT) missing_sent++;
       }
     }
-    r->protest = (missing_sent >= ch->cfg.protest_min) ? 1u : 0u;
+    r->protest = (ch->protested || (missing_sent >= ch->cfg.protest_min)) ? 1u : 0u;
   }
   /* HAS_STATE_HASH: my local replay's true hash at c.tick equals the checkpoint's */
   if (ch->state_hash_fn != NULL) {

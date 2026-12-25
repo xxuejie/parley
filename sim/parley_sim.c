@@ -299,6 +299,11 @@ static void witness_send(sim_world_t *w, uint8_t p, const uint8_t *cmd, size_t l
 
 /* deliver q[idx]: a modeled action (sink fires) consumes it from net; an unmodeled one
  * (duplicate, inbox traffic, join) leaves the spec's net unchanged */
+static uint8_t g_hook_every;             /* --hook-every 1: a forced hook keeps firing until its budget */
+static const char *g_force_p_hook = NULL;  /* --p-hook NAME: apply this player hook on its first opportunity */
+static int fake_snap_pending(sim_world_t *w, const sim_msg_t *m);
+static int hk_fake_challenge_on_snap(sim_world_t *w, uint8_t p, const uint8_t *framed, size_t len);
+
 static void deliver_idx(sim_world_t *w, size_t idx) {
   sim_msg_t m = w->q[idx];
   queue_remove_at(w, idx);
@@ -333,8 +338,22 @@ static void deliver_idx(sim_world_t *w, size_t idx) {
   parley_channel_t *dst = (m.to == PARLEY_SERVER_SLOT) ? w->srv : w->cli[m.to];
   w->delivering = &m;
   w->sink_fired = 0;
+  /* ByzPlayerFakeChallenge composes the receipt with the bare challenge: the C's own
+   * PlayerRecvSnap line is held back and the composed step is emitted below */
+  const int fake_snap = fake_snap_pending(w, &m);
+  if (fake_snap) w->suppress_sink = 1;
   const int rc = parley_channel_recv(dst, m.from, (parley_delivery_t)m.cls, m.pkt, m.len);
   if (rc != PARLEY_OK) sim_fail("recv rejected a packet");
+  if (fake_snap) {
+    w->suppress_sink = 0;
+    w->sink_fired = 1; /* the snapshot was consumed */
+    if ((w->cli[m.to]->inbox_order == PARLEY_INBOX_NONE) && hk_fake_challenge_on_snap(w, m.to, m.pkt, m.len)) {
+      if (!g_hook_every) g_force_p_hook = NULL; /* one shot unless --hook-every */
+      sim_trace_emit(w, "ByzPlayerFakeChallenge");
+    } else {
+      sim_trace_emit(w, "PlayerRecvSnap"); /* the C challenged honestly (or the fake could not be built): its own step */
+    }
+  }
   w->delivering = NULL;
   /* the host's inbox board + the Judge's evidence, maintained at the spec's own events */
   if ((m.cls != PARLEY_DELIVERY_INBOX) || (m.pkt[0] == PARLEY_MSG_ACK)) {
@@ -425,7 +444,6 @@ static uint32_t chunk_of(const parley_config_t *c, uint32_t t) { return ((t - 1u
 
 /* ------------------------------------------------------------- the world */
 static uint8_t g_witness;                /* --witness 1: WitnessOn = TRUE, StallPub = "WITNESS" */
-static uint8_t g_hook_every;             /* --hook-every 1: a forced hook keeps firing until its budget */
 static const char *g_case_out = NULL;    /* --case-out FILE: write the Judge's evidence bundle + expected verdict */
 static uint8_t g_delay_ack = 0;         /* --delay-ack N: reliable-class (Channel 0) delivery delay in rounds */
 static double g_snap_loss = 0.0;        /* --snap-loss P: snapshot loss (never the snapshot a client needs to heartbeat) */
@@ -664,7 +682,6 @@ static int hk_stall_forever(sim_world_t *w) {
 }
 
 static const char *g_force_hook = NULL;    /* --hook NAME: apply this server hook on its first opportunity */
-static const char *g_force_p_hook = NULL;  /* --p-hook NAME: apply this player hook on its first opportunity */
 
 static int hook_named(const char *name, const char *want) { return (want != NULL) && (strcmp(name, want) == 0); }
 
@@ -767,17 +784,23 @@ static int hk_disconnect(sim_world_t *w, uint8_t p) {
  * withholding acks or disconnecting would leave the honest core unable to advance (it
  * insists on publishing the stall that the spec's reduction forbids). Equivocation never
  * freezes; the exhaustive BothByz config covers the freezing combinations at model scale. */
-/* ByzPlayerFakeChallenge: a Byzantine player posts a StallChallenge it has no right to, attaching
- * the newest snapshot it really received (signatures are perfect: nothing else would verify) and
- * claiming its own k_acked. For an honest server that snapshot's tick is never past T_allow of
- * the chunk the eventual stall is about, so the Judge treats it as a bare claim: no slash. */
-static int hk_fake_challenge(sim_world_t *w, uint8_t p) {
+/* ByzPlayerFakeChallenge (spec): a Byzantine player challenges upon RECEIVING a snapshot it has
+ * no right to challenge on, attaching that very snapshot (payload stripped) and claiming the
+ * chunk it has acked: the plausible lie. For an honest server that snapshot's tick is never past
+ * T_allow of a chunk >= the server's k_last, so the Judge treats the challenge as a bare claim:
+ * no slash, and no blocked stall excuse. One composed step with the receipt, as in the spec. */
+static int hk_fake_challenge_on_snap(sim_world_t *w, uint8_t p, const uint8_t *framed, size_t len) {
   parley_channel_t *ch = w->cli[p];
-  if (w->srv->match_over || !w->connected[p] || (w->cfg.stall_publication == PARLEY_STALL_NONE)) return 0;
-  if ((ch->last_snap_tick == 0u) || (w->last_snap_len[p] != PARLEY_CHALLENGE_SNAP_SIZE)) return 0; /* nothing to attach yet */
-  if (w->inbox->order[p] != PARLEY_INBOX_NONE) return 0; /* spec: inbox_order[p] = "NONE" */
+  uint8_t type, sig[PARLEY_SIG_SIZE], snapmsg[PARLEY_CHALLENGE_SNAP_SIZE];
+  const uint8_t *msg;
+  size_t n;
+  parley_snapshot_t sn;
+  if ((parley_decode_frame(framed, len, &type, &msg, &n) != 0) || (type != PARLEY_MSG_SNAPSHOT) ||
+      (parley_decode_snapshot(msg, n, w->g.session_id, &sn, sig) != 0)) return 0;
+  sn.payload_len = 0u;
+  if (parley_encode_snapshot(&sn, sig, snapmsg, sizeof(snapmsg)) != PARLEY_CHALLENGE_SNAP_SIZE) return 0;
   uint8_t cbody[1u + PARLEY_SESSION_ID_SIZE + 8u + PARLEY_CHALLENGE_SNAP_SIZE], cmsg[1u + PARLEY_CHALLENGE_SIZE], csig[PARLEY_SIG_SIZE];
-  const size_t cbn = parley_encode_challenge_body(p, w->g.session_id, ch->k_acked, ch->last_snap_tick, w->last_snap_msg[p], cbody, sizeof(cbody));
+  const size_t cbn = parley_encode_challenge_body(p, w->g.session_id, ch->k_acked, sn.tick, snapmsg, cbody, sizeof(cbody));
   if (cbn == 0u) sim_fail("fake challenge: encode");
   sim_sign(w->csec[p], PARLEY_SIGN_CHALLENGE, cbody, cbn, csig);
   cmsg[0] = (uint8_t)PARLEY_MSG_CHALLENGE; /* staged packets are framed [type][message] */
@@ -785,11 +808,19 @@ static int hk_fake_challenge(sim_world_t *w, uint8_t p) {
   memcpy(cmsg + 1u + cbn, csig, PARLEY_SIG_SIZE);
   ch->inbox_order = PARLEY_INBOX_CHALLENGE_FIRST; /* the client's own record of what it posted */
   ch->chal_k = ch->k_acked;
-  ch->chal_tick = ch->last_snap_tick;
+  ch->chal_tick = sn.tick;
   stage_tx_pkt(w, ch, PARLEY_SERVER_SLOT, PARLEY_DELIVERY_INBOX, cmsg, sizeof(cmsg));
   w->byz_p_ops++;
-  sim_trace_emit(w, "ByzPlayerFakeChallenge");
   return 1;
+}
+
+/* the fake challenge fires at the delivery of a snapshot to a Byzantine player (spec: the
+ * receipt itself is the action), provided nothing is on record for it yet */
+static int fake_snap_pending(sim_world_t *w, const sim_msg_t *m) {
+  return (m->pkt[0] == PARLEY_MSG_SNAPSHOT) && !m->ghost && (m->to < w->cfg.num_players) && g_byz_players[m->to] &&
+         (g_force_p_hook != NULL) && hook_named("byz_player_fake_challenge", g_force_p_hook) &&
+         (w->cli[m->to]->inbox_order == PARLEY_INBOX_NONE) && (w->byz_p_ops < g_max_player_ops) && w->connected[m->to] &&
+         !w->srv->match_over && (w->cfg.stall_publication != PARLEY_STALL_NONE);
 }
 
 static void player_hook(sim_world_t *w, uint8_t p) {
@@ -801,7 +832,6 @@ static void player_hook(sim_world_t *w, uint8_t p) {
     if (may_freeze && hook_named("byz_player_withhold_ack", g_force_p_hook)) done = hk_withhold_ack(w, p);
     else if (hook_named("byz_player_equivocate", g_force_p_hook)) done = hk_player_equivocate(w, p);
     else if (may_freeze && hook_named("byz_player_disconnect", g_force_p_hook)) done = hk_disconnect(w, p);
-    else if (hook_named("byz_player_fake_challenge", g_force_p_hook)) done = hk_fake_challenge(w, p);
     if (done && !g_hook_every) g_force_p_hook = NULL;
     return;
   }

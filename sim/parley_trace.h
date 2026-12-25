@@ -84,8 +84,6 @@ typedef struct {
   uint8_t receipted[SIM_MAX_PLAYERS][SIM_BITMAP_BYTES]; /* server_receipted[p] */
   uint8_t excused[SIM_MAX_PLAYERS][SIM_BITMAP_BYTES];   /* excused_ticks[p] (fixed at freeze time) */
   uint8_t witness[SIM_MAX_PLAYERS][SIM_BITMAP_BYTES];   /* witness_ticks[p] (on-time witnessed) */
-  uint8_t last_snap_msg[SIM_MAX_PLAYERS][PARLEY_CHALLENGE_SNAP_SIZE]; /* newest snapshot each client received, payload stripped: what a (fake) challenge can attach */
-  uint8_t last_snap_len[SIM_MAX_PLAYERS];
   uint32_t inbox_hb[SIM_MAX_PLAYERS];                     /* spec inbox_hb[p], tracked as state: server_tick when p posts a heartbeat/InboxAck while the match is live, 0 from the advance that makes p's new entry PRESENT */
   uint8_t connected[SIM_MAX_PLAYERS];
   uint8_t withheld[SIM_MAX_PLAYERS];                   /* spec withheld[p]: a checkpoint was withheld from p */
