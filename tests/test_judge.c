@@ -521,9 +521,25 @@ static void silent_p0(world_t *w, silent_t *sv, uint32_t kl, int heartbeat) {
     /* the case presents p0 as the server sees it (sealed = chunk kl): drop the InboxAck */
     w->cli[0].ch->issued_acks_len = (uint8_t)kl;
   }
-  uint8_t cb[64];
-  const size_t cbn = parley_encode_challenge_body(0u, w->g.session_id, kl, MAXT, cb, sizeof(cb));
-  sv->challenge_len = signed_pkt(PARLEY_MSG_CHALLENGE, PARLEY_SIGN_CHALLENGE, cb, cbn, w->csec[0], sv->challenge, sizeof(sv->challenge));
+  /* the challenge carries its evidence: a server-signed snapshot for p0. heartbeat == 2 builds
+   * the sore loser's version instead, a stale snapshot at exactly T_allow(kl): a bare claim. */
+  {
+    parley_snapshot_t sn;
+    memset(&sn, 0, sizeof(sn));
+    memcpy(sn.session_id, w->g.session_id, PARLEY_SESSION_ID_SIZE);
+    sn.slot = 0u;
+    sn.tick = (heartbeat == 2) ? sv->t_allow : MAXT;
+    sn.ack_tick = sn.tick;
+    uint8_t sbody[PARLEY_SESSION_ID_SIZE + 50u];
+    const size_t sbn = parley_encode_snapshot_body(&sn, sbody, sizeof(sbody));
+    uint8_t ssig[PARLEY_SIG_SIZE];
+    sign_body(PARLEY_SIGN_SNAP, sbody, sbn, w->ssec, ssig);
+    uint8_t snapmsg[PARLEY_CHALLENGE_SNAP_SIZE];
+    assert(parley_encode_snapshot(&sn, ssig, snapmsg, sizeof(snapmsg)) == PARLEY_CHALLENGE_SNAP_SIZE);
+    uint8_t cb[1u + PARLEY_SESSION_ID_SIZE + 8u + PARLEY_CHALLENGE_SNAP_SIZE];
+    const size_t cbn = parley_encode_challenge_body(0u, w->g.session_id, kl, sn.tick, snapmsg, cb, sizeof(cb));
+    sv->challenge_len = signed_pkt(PARLEY_MSG_CHALLENGE, PARLEY_SIGN_CHALLENGE, cb, cbn, w->csec[0], sv->challenge, sizeof(sv->challenge));
+  }
 }
 
 /* the Judge is terminal after a verdict: a fresh instance per scenario variant */
@@ -586,6 +602,15 @@ static void test_forfeit_in_stall(void) {
   w->cs->pl[0].inbox.challenge = sv.challenge; w->cs->pl[0].inbox.challenge_len = sv.challenge_len;
   assert(settle_silent(w, &r) == PARLEY_OK && r.reject == PARLEY_JUDGE_REJ_NONE);
   assert(r.state == PARLEY_JUDGE_VOID_SERVER_FAULT && r.server_slashed);
+  world_free(w); free(sv.cand);
+  /* a challenge whose snapshot is not past T_allow(kl) is a bare claim: the forfeit stands */
+  w = world_init_d(MAXT - K * 2u);
+  silent_p0(w, &sv, 2u, 2);
+  build_silent(w, &sv);
+  w->cs->pl[0].inbox.order = PARLEY_INBOX_CHALLENGE_FIRST;
+  w->cs->pl[0].inbox.challenge = sv.challenge; w->cs->pl[0].inbox.challenge_len = sv.challenge_len;
+  assert(settle_silent(w, &r) == PARLEY_OK && r.reject == PARLEY_JUDGE_REJ_NONE);
+  assert(r.state == PARLEY_JUDGE_SETTLED_UNILATERAL && !r.server_slashed && r.settled_forfeit[0]);
   world_free(w); free(sv.cand);
   /* challenge-first without the signed challenge is not evidence: ARG */
   w = world_init_d(MAXT - K * 2u);

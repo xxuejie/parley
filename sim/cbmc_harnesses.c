@@ -96,7 +96,7 @@ static uint8_t *hostile(size_t len) {
 
 #define H_chal(LEN) \
   int h_chal_##LEN(void) { uint8_t *in = hostile(LEN); uint8_t slot, sid[32], sig[65]; uint32_t ka, st; \
-    (void)parley_decode_challenge(in, LEN, &slot, sid, &ka, &st, sig); return 0; }
+    uint8_t snap[PARLEY_CHALLENGE_SNAP_SIZE]; (void)parley_decode_challenge(in, LEN, &slot, sid, &ka, &st, snap, sig); return 0; }
 
 #define H_req(LEN) \
   int h_req_##LEN(void) { uint8_t *in = hostile(LEN); uint8_t slot; uint32_t k; \

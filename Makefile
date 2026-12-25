@@ -245,7 +245,8 @@ trace-replay: $(BUILD)/parley_sim spec/TraceValidate.tla scripts/trace_to_tla.py
 
 # Byzantine coverage: every fault hook of the spec (server: forge, retro_drop, equivocate,
 # (under a Byzantine server a Byzantine player never freezes: see player_hook),
-# withhold_ckpt, live_censor, stall_forever; player: withhold_ack, equivocate, disconnect)
+# withhold_ckpt, live_censor, stall_forever; player: withhold_ack, equivocate, disconnect,
+# frame_witness, fake_challenge)
 # forced on its first opportunity, alone and in combination. Format:
 #   name:seed:ticks:loss:byz_server:byz_players:p_hook:server_hook:max_server_ops:max_player_ops:witness:hook_every
 #   [:server_p]  (server_p: probability that a forced server hook fires per opportunity; default 1)
@@ -274,6 +275,7 @@ BYZ_REPLAYS = \
   censor_witness:5:12:0.0:1:none:random:byz_server_live_censor:4:0:1:1 \
   censor_witness2:14:12:0.0:1:none:random:byz_server_live_censor:4:0:1:1 \
   censor_no_forfeit:59:12:0.0:1:none:random:byz_server_live_censor:8:0:1:1:0.55 \
+  fake_challenge:2:12:0.0:0:p2:byz_player_fake_challenge:random:0:4:0:0 \
   zk_coop:1:12:0.3:0:none:random:random:0:0:0:0 \
   disputed_heartbeat:7:12:0.5:0:none:random:random:0:0:0:0
 # the Judge conformance vectors (tests/judge_vectors) are generated from these scenarios; their
@@ -288,6 +290,7 @@ JUDGE_VECTORS := \
   fault_retro_drop:106:12:0.2:1:p2:byz_player_equivocate:byz_server_retro_drop:3:2:0:0 \
   fault_censor_witness:5:12:0.0:1:none:random:byz_server_live_censor:4:0:1:1 \
   fault_censor_no_forfeit:59:12:0.0:1:none:random:byz_server_live_censor:8:0:1:1:0.55 \
+  fault_fake_challenge:2:12:0.0:0:p2:byz_player_fake_challenge:random:0:4:0:0 \
   timeout_void:8:8:0.0:1:none:none:byz_server_stall_forever:3:2:0:0
 trace-replay-byz: $(BUILD)/parley_sim spec/TraceValidate.tla scripts/trace_to_tla.py
 	@mkdir -p $(TRACES); fail=0; \

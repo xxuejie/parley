@@ -163,12 +163,16 @@ int parley_decode_ckpt_request(const uint8_t *in, size_t len, uint8_t *slot, uin
 size_t parley_encode_heartbeat_body(uint8_t slot, const uint8_t session_id[32], uint32_t tick, uint8_t *out, size_t cap);
 int parley_decode_heartbeat(const uint8_t *in, size_t len, uint8_t *slot, uint8_t session_id[32], uint32_t *tick,
                             uint8_t sig[65]);
-#define PARLEY_CHALLENGE_SIZE 106u /* body 41 + sig 65 */
+#define PARLEY_CHALLENGE_SNAP_SIZE 128u /* the embedded snapshot message, payload stripped: parley_snapshot_wire_size(0) */
+#define PARLEY_CHALLENGE_SIZE 234u /* body 41 + snapshot 128 + sig 65 */
 /* [signed CHALLENGE] session_id[32] slot k_acked snap_tick */
+/* STALL_CHALLENGE: the player claims the server is past T_allow(k_acked) without delivering
+ * checkpoint k_acked+1, and embeds the server-signed snapshot that proves it (payload stripped:
+ * the payload is not signed), so the inbox and the Judge verify the claim instead of trusting it. */
 size_t parley_encode_challenge_body(uint8_t slot, const uint8_t session_id[32], uint32_t k_acked, uint32_t snap_tick,
-                                    uint8_t *out, size_t cap);
+                                    const uint8_t snapshot[PARLEY_CHALLENGE_SNAP_SIZE], uint8_t *out, size_t cap);
 int parley_decode_challenge(const uint8_t *in, size_t len, uint8_t *slot, uint8_t session_id[32], uint32_t *k_acked,
-                            uint32_t *snap_tick, uint8_t sig[65]);
+                            uint32_t *snap_tick, uint8_t snapshot[PARLEY_CHALLENGE_SNAP_SIZE], uint8_t sig[65]);
 
 /* ---- Framing: [type u8][message] ---------------------------------------------- */
 size_t parley_frame_size(parley_msg_type_t type, size_t msg_size);            /* 1 + msg_size, or 0 */

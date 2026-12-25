@@ -439,7 +439,7 @@ static void test_malformed_and_misrouted_packets_are_ignored(void) {
    * body(41) || sig(65) == PARLEY_CHALLENGE_SIZE; it used to be 3 bytes too long, which made
    * the server verify the signature over the wrong span and drop every challenge.) */
   {
-    uint8_t body[64], pkt2[1u + PARLEY_CHALLENGE_SIZE], sig[PARLEY_SIG_SIZE], dg[32];
+    uint8_t body[1u + PARLEY_SESSION_ID_SIZE + 8u + PARLEY_CHALLENGE_SNAP_SIZE], pkt2[1u + PARLEY_CHALLENGE_SIZE], sig[PARLEY_SIG_SIZE], dg[32];
     parley_keccak256_ctx_t cx; parley_hash32_t h;
     const size_t bn = parley_encode_heartbeat_body(0u, w.g.session_id, 1u, body, sizeof(body));
     assert(bn == 37u);
@@ -452,8 +452,11 @@ static void test_malformed_and_misrouted_packets_are_ignored(void) {
     assert(1u + bn + PARLEY_SIG_SIZE == 1u + PARLEY_HEARTBEAT_SIZE);
     assert(parley_channel_recv(w.srv.ch, 0u, PARLEY_DELIVERY_INBOX, pkt2, 1u + PARLEY_HEARTBEAT_SIZE) == PARLEY_OK);
     assert(w.srv.ch->inbox_hb_view[0] == 1u);
-    const size_t cbn = parley_encode_challenge_body(0u, w.g.session_id, 0u, 1u, body, sizeof(body));
-    assert(cbn == 41u);
+    /* the challenge must carry the server-signed snapshot that justifies it: a zeroed one is a
+     * bare claim (ignored), one signed by the server for tick 1 is recognised with its claim */
+    uint8_t snap0[PARLEY_CHALLENGE_SNAP_SIZE] = {0u};
+    size_t cbn = parley_encode_challenge_body(0u, w.g.session_id, 0u, 1u, snap0, body, sizeof(body));
+    assert(cbn == 41u + PARLEY_CHALLENGE_SNAP_SIZE);
     parley_keccak256_init(&cx); parley_keccak256_update(&cx, PARLEY_DOMAIN, PARLEY_DOMAIN_LEN);
     parley_keccak256_update(&cx, "CHALLENGE", 9u); parley_keccak256_update(&cx, body, cbn); parley_keccak256_final(&cx, &h);
     memcpy(dg, h.b, 32u);
@@ -462,7 +465,26 @@ static void test_malformed_and_misrouted_packets_are_ignored(void) {
     memcpy(pkt2 + 1u, body, cbn); memcpy(pkt2 + 1u + cbn, sig, PARLEY_SIG_SIZE);
     assert(1u + cbn + PARLEY_SIG_SIZE == 1u + PARLEY_CHALLENGE_SIZE);
     assert(parley_channel_recv(w.srv.ch, 0u, PARLEY_DELIVERY_INBOX, pkt2, 1u + PARLEY_CHALLENGE_SIZE) == PARLEY_OK);
-    assert(w.srv.ch->challenge_seen[0] == 1u);
+    assert(w.srv.ch->challenge_seen[0] == 0u);
+    parley_snapshot_t sn;
+    memset(&sn, 0, sizeof(sn));
+    memcpy(sn.session_id, w.g.session_id, PARLEY_SESSION_ID_SIZE);
+    sn.slot = 0u; sn.tick = 1u; sn.ack_tick = 1u;
+    uint8_t sbody[PARLEY_SESSION_ID_SIZE + 50u], ssig[PARLEY_SIG_SIZE], snapmsg[PARLEY_CHALLENGE_SNAP_SIZE];
+    const size_t sbn = parley_encode_snapshot_body(&sn, sbody, sizeof(sbody));
+    parley_keccak256_init(&cx); parley_keccak256_update(&cx, PARLEY_DOMAIN, PARLEY_DOMAIN_LEN);
+    parley_keccak256_update(&cx, "SNAP", 4u); parley_keccak256_update(&cx, sbody, sbn); parley_keccak256_final(&cx, &h);
+    memcpy(dg, h.b, 32u);
+    assert(parley_sign(ssig, w.ssec, dg) == 0);
+    assert(parley_encode_snapshot(&sn, ssig, snapmsg, sizeof(snapmsg)) == PARLEY_CHALLENGE_SNAP_SIZE);
+    cbn = parley_encode_challenge_body(0u, w.g.session_id, 0u, 1u, snapmsg, body, sizeof(body));
+    parley_keccak256_init(&cx); parley_keccak256_update(&cx, PARLEY_DOMAIN, PARLEY_DOMAIN_LEN);
+    parley_keccak256_update(&cx, "CHALLENGE", 9u); parley_keccak256_update(&cx, body, cbn); parley_keccak256_final(&cx, &h);
+    memcpy(dg, h.b, 32u);
+    assert(parley_sign(sig, w.csec[0], dg) == 0);
+    memcpy(pkt2 + 1u, body, cbn); memcpy(pkt2 + 1u + cbn, sig, PARLEY_SIG_SIZE);
+    assert(parley_channel_recv(w.srv.ch, 0u, PARLEY_DELIVERY_INBOX, pkt2, 1u + PARLEY_CHALLENGE_SIZE) == PARLEY_OK);
+    assert(w.srv.ch->challenge_seen[0] == 1u && w.srv.ch->challenge_k[0] == 0u && w.srv.ch->challenge_tick[0] == 1u);
   }
   /* the server cannot advance without the window: tick 1 is MISSING for both, consec=1 */
   assert(parley_channel_advance_tick(w.srv.ch, hash, 0) == PARLEY_OK);

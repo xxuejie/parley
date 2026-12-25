@@ -767,6 +767,31 @@ static int hk_disconnect(sim_world_t *w, uint8_t p) {
  * withholding acks or disconnecting would leave the honest core unable to advance (it
  * insists on publishing the stall that the spec's reduction forbids). Equivocation never
  * freezes; the exhaustive BothByz config covers the freezing combinations at model scale. */
+/* ByzPlayerFakeChallenge: a Byzantine player posts a StallChallenge it has no right to, attaching
+ * the newest snapshot it really received (signatures are perfect: nothing else would verify) and
+ * claiming its own k_acked. For an honest server that snapshot's tick is never past T_allow of
+ * the chunk the eventual stall is about, so the Judge treats it as a bare claim: no slash. */
+static int hk_fake_challenge(sim_world_t *w, uint8_t p) {
+  parley_channel_t *ch = w->cli[p];
+  if (w->srv->match_over || !w->connected[p] || (w->cfg.stall_publication == PARLEY_STALL_NONE)) return 0;
+  if ((ch->last_snap_tick == 0u) || (w->last_snap_len[p] != PARLEY_CHALLENGE_SNAP_SIZE)) return 0; /* nothing to attach yet */
+  if (w->inbox->order[p] != PARLEY_INBOX_NONE) return 0; /* spec: inbox_order[p] = "NONE" */
+  uint8_t cbody[1u + PARLEY_SESSION_ID_SIZE + 8u + PARLEY_CHALLENGE_SNAP_SIZE], cmsg[1u + PARLEY_CHALLENGE_SIZE], csig[PARLEY_SIG_SIZE];
+  const size_t cbn = parley_encode_challenge_body(p, w->g.session_id, ch->k_acked, ch->last_snap_tick, w->last_snap_msg[p], cbody, sizeof(cbody));
+  if (cbn == 0u) sim_fail("fake challenge: encode");
+  sim_sign(w->csec[p], PARLEY_SIGN_CHALLENGE, cbody, cbn, csig);
+  cmsg[0] = (uint8_t)PARLEY_MSG_CHALLENGE; /* staged packets are framed [type][message] */
+  memcpy(cmsg + 1u, cbody, cbn);
+  memcpy(cmsg + 1u + cbn, csig, PARLEY_SIG_SIZE);
+  ch->inbox_order = PARLEY_INBOX_CHALLENGE_FIRST; /* the client's own record of what it posted */
+  ch->chal_k = ch->k_acked;
+  ch->chal_tick = ch->last_snap_tick;
+  stage_tx_pkt(w, ch, PARLEY_SERVER_SLOT, PARLEY_DELIVERY_INBOX, cmsg, sizeof(cmsg));
+  w->byz_p_ops++;
+  sim_trace_emit(w, "ByzPlayerFakeChallenge");
+  return 1;
+}
+
 static void player_hook(sim_world_t *w, uint8_t p) {
   if (!g_byz_players[p] || (w->byz_p_ops >= g_max_player_ops)) return;
   drain_tx(w); /* a fresh checkpoint is still in the server's tx ring: stage it into net/queue */
@@ -776,6 +801,7 @@ static void player_hook(sim_world_t *w, uint8_t p) {
     if (may_freeze && hook_named("byz_player_withhold_ack", g_force_p_hook)) done = hk_withhold_ack(w, p);
     else if (hook_named("byz_player_equivocate", g_force_p_hook)) done = hk_player_equivocate(w, p);
     else if (may_freeze && hook_named("byz_player_disconnect", g_force_p_hook)) done = hk_disconnect(w, p);
+    else if (hook_named("byz_player_fake_challenge", g_force_p_hook)) done = hk_fake_challenge(w, p);
     if (done && !g_hook_every) g_force_p_hook = NULL;
     return;
   }

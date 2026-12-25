@@ -20,6 +20,7 @@
  *   constants        -> judge_* (OPEN until the C Judge exists), byz_* (0 in the honest DST)
  */
 #include "parley_trace.h"
+#include "parley_inbox.h"
 #include "parley_judge.h"
 
 #include <stdarg.h>
@@ -473,6 +474,24 @@ static void write_ack_or_none(FILE *f, sim_world_t *w, const parley_ack_t *a) {
 /* inbox_order[p] as the spec sees it: a challenge posted by p dominates; otherwise a stall
  * the server has published counts (ServerPublishStall sets STALL_FIRST) even before the client
  * has received it; ServerRecvAck clears the published stall. */
+/* TAllow(kl) = max(Warmup, K * (kl + U)) (spec) */
+static uint32_t spec_t_allow(const parley_config_t *c, uint32_t kl) {
+  const uint32_t t = c->checkpoint_interval * (kl + c->max_unacked_chunks);
+  return (t > c->warmup_ticks) ? t : c->warmup_ticks;
+}
+
+/* ChallengeValid(p, kl) (spec): the challenge on record claimed a chunk >= kl and attached a
+ * server-signed snapshot past T_allow of the claimed chunk */
+static int spec_challenge_valid(sim_world_t *w, uint8_t p, uint32_t kl) {
+  uint8_t type, slot, sid[PARLEY_SESSION_ID_SIZE], snap[PARLEY_CHALLENGE_SNAP_SIZE], sig[PARLEY_SIG_SIZE];
+  const uint8_t *msg;
+  size_t n;
+  uint32_t k, tick;
+  if (!w->inbox->has_challenge[p] || (parley_decode_frame(w->inbox->challenge[p], w->inbox->challenge_len[p], &type, &msg, &n) != 0) ||
+      (type != PARLEY_MSG_CHALLENGE) || (parley_decode_challenge(msg, n, &slot, sid, &k, &tick, snap, sig) != 0)) return 0;
+  return (k >= kl) && (tick > spec_t_allow(&w->cfg, k));
+}
+
 static const char *spec_inbox_order(sim_world_t *w, uint8_t p) {
   if (w->cli[p]->inbox_order == PARLEY_INBOX_CHALLENGE_FIRST) return "CHALLENGE_FIRST";
   parley_stall_msg_t st;
@@ -545,6 +564,8 @@ void sim_trace_emit(sim_world_t *w, const char *action) {
   for (uint8_t p = 0u; p < N; p++) fprintf(f, "%s\"%s\":%u", p ? "," : "", sim_player_name(p), w->cli[p]->k_acked);
   fputs("},\"connected\":{", f);
   for (uint8_t p = 0u; p < N; p++) fprintf(f, "%s\"%s\":%s", p ? "," : "", sim_player_name(p), w->connected[p] ? "true" : "false");
+  fputs("},\"last_snap\":{", f);
+  for (uint8_t p = 0u; p < N; p++) fprintf(f, "%s\"%s\":%u", p ? "," : "", sim_player_name(p), w->cli[p]->last_snap_tick);
   fputs("},\"receipted\":{", f);
   for (uint8_t p = 0u; p < N; p++) {
     fprintf(f, "%s\"%s\":", p ? "," : "", sim_player_name(p));
@@ -613,6 +634,15 @@ void sim_trace_emit(sim_world_t *w, const char *action) {
    * before the client has received it; ServerRecvAck clears the published stall. */
   fputs("},\"inbox_order\":{", f);
   for (uint8_t p = 0u; p < N; p++) fprintf(f, "%s\"%s\":\"%s\"", p ? "," : "", sim_player_name(p), spec_inbox_order(w, p));
+  /* inbox_chal[p]: the challenge on record, ChalRec(k, tick), from the client's own record of
+   * what it posted (set in the posting step, like inbox_order; the mock inbox sees the packet
+   * only when the tx ring is drained) */
+  fputs("},\"inbox_chal\":{", f);
+  for (uint8_t p = 0u; p < N; p++) {
+    fprintf(f, "%s\"%s\":", p ? "," : "", sim_player_name(p));
+    if (w->cli[p]->inbox_order == PARLEY_INBOX_CHALLENGE_FIRST) fprintf(f, "{\"kind\":\"CHAL\",\"k\":%u,\"tick\":%u}", w->cli[p]->chal_k, w->cli[p]->chal_tick);
+    else fputs("{\"kind\":\"NONE\"}", f);
+  }
   fputs("},\"inbox_ack\":{", f);
   for (uint8_t p = 0u; p < N; p++) {
     fprintf(f, "%s\"%s\":", p ? "," : "", sim_player_name(p));
@@ -754,6 +784,20 @@ void sim_trace_sink(void *ctx, const void *obj, const char *action, const char *
     const uint8_t p = ch->cfg.my_slot;
     if ((p < SIM_MAX_PLAYERS) && (w->inbox_hb[p] < w->srv->server_tick)) w->inbox_hb[p] = w->srv->server_tick; /* MAX2(@, server_tick) */
   }
+  if (strcmp(action, "PlayerRecvSnap") == 0) {
+    /* last_snap'[p] = MAX2(@, s.tick): remember the snapshot itself (payload stripped) so a
+     * Byzantine player's fake challenge can attach the newest one it really received */
+    uint8_t type, sig[PARLEY_SIG_SIZE];
+    const uint8_t *msg;
+    size_t n;
+    parley_snapshot_t sn;
+    if ((w->delivering != NULL) && (parley_decode_frame(w->delivering->pkt, w->delivering->len, &type, &msg, &n) == 0) && (type == PARLEY_MSG_SNAPSHOT) &&
+        (parley_decode_snapshot(msg, n, w->g.session_id, &sn, sig) == 0)) {
+      const uint8_t p = ch->cfg.my_slot;
+      sn.payload_len = 0u;
+      if ((p < SIM_MAX_PLAYERS) && (parley_encode_snapshot(&sn, sig, w->last_snap_msg[p], PARLEY_CHALLENGE_SNAP_SIZE) == PARLEY_CHALLENGE_SNAP_SIZE)) w->last_snap_len[p] = PARLEY_CHALLENGE_SNAP_SIZE;
+    }
+  }
   if (strcmp(action, "ServerAdvanceTick") == 0) {
     const parley_channel_t *srv = (const parley_channel_t *)ch;
     const uint32_t t = srv->server_tick;
@@ -786,9 +830,12 @@ void sim_trace_sink(void *ctx, const void *obj, const char *action, const char *
         size_t n;
         const int published = !w->fake_stall[p] && (parley_decode_frame(fr, srv->inbox_stall.stride, &type, &msg, &n) == 0) && (type == PARLEY_MSG_STALL) &&
                               (parley_decode_stall(msg, n, &st, s1, s2) == 0) && (st.k_due == kd);
-        const int stall_first = (w->cli[p]->inbox_order != PARLEY_INBOX_CHALLENGE_FIRST) && (strcmp(spec_inbox_order(w, p), "STALL_FIRST") == 0);
+        /* unchallenged: STALL_FIRST, or a challenge on record that is not valid for this stall
+         * (a bare challenge neither slashes nor un-excuses) */
+        const int stall_first = strcmp(spec_inbox_order(w, p), "STALL_FIRST") == 0;
+        const int bare_challenge = (w->cli[p]->inbox_order == PARLEY_INBOX_CHALLENGE_FIRST) && !spec_challenge_valid(w, p, kd - 1u);
         const int has_ack = w->cli[p]->inbox_ack[p].valid && (w->cli[p]->inbox_ack[p].chunk >= kd);
-        if (published && stall_first && !has_ack) parley_bitmap_set(w->excused[p], t);
+        if (published && (stall_first || bare_challenge) && !has_ack) parley_bitmap_set(w->excused[p], t);
       }
     }
   }

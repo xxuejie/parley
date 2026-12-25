@@ -53,6 +53,8 @@ typedef struct {
   uint32_t stall_chunk, stall_tick;
   uint8_t stall_commit[PARLEY_DIGEST_SIZE];
   uint8_t has_inbox_ack;
+  uint32_t chal_k;      /* the challenge on record: claimed chunk (ChallengeValid) */
+  uint32_t chal_tick;   /* ... and the attached server-signed snapshot's tick (0 = no valid snapshot) */
   uint32_t inbox_ack_chunk;
   uint8_t has_hb;
   uint32_t hb_tick;
@@ -377,14 +379,25 @@ static int pj_intake_inbox(parley_judge_t *j, uint8_t p, const parley_judge_inbo
     pl->hb_tick = tick;
   }
   if (v->order == PARLEY_INBOX_CHALLENGE_FIRST) {
-    uint8_t type, slot, sid[PARLEY_SESSION_ID_SIZE], sig[PARLEY_SIG_SIZE];
+    uint8_t type, slot, sid[PARLEY_SESSION_ID_SIZE], sig[PARLEY_SIG_SIZE], snap[PARLEY_CHALLENGE_SNAP_SIZE], ssig[PARLEY_SIG_SIZE];
     const uint8_t *msg;
     size_t n;
     uint32_t ka, st_;
     if ((v->challenge == NULL) || (parley_decode_frame(v->challenge, v->challenge_len, &type, &msg, &n) != 0) || (type != PARLEY_MSG_CHALLENGE)) PJ_FAIL(PARLEY_JUDGE_EV_INBOX, p, 0u);
-    if (parley_decode_challenge(msg, n, &slot, sid, &ka, &st_, sig) != 0) PJ_FAIL(PARLEY_JUDGE_EV_INBOX, p, 0u);
+    if (parley_decode_challenge(msg, n, &slot, sid, &ka, &st_, snap, sig) != 0) PJ_FAIL(PARLEY_JUDGE_EV_INBOX, p, 0u);
     if ((slot != p) || (memcmp(sid, j->genesis.session_id, PARLEY_SESSION_ID_SIZE) != 0)) PJ_FAIL(PARLEY_JUDGE_EV_INBOX, p, 0u);
     if (pj_verify(j, p, sig, PARLEY_SIGN_CHALLENGE, msg, n - PARLEY_SIG_SIZE) != 1) PJ_FAIL(PARLEY_JUDGE_EV_INBOX, p, 0u);
+    /* ChallengeValid (spec): the attached snapshot must be the server's own, addressed to p,
+     * and its tick must be past T_allow of the claimed chunk. A stale or foreign snapshot is a
+     * bare claim: the challenge is on record but worth nothing. */
+    pl->chal_k = ka;
+    pl->chal_tick = 0u; /* invalid until the snapshot checks out */
+    parley_snapshot_t sn;
+    uint8_t sbody[PARLEY_SESSION_ID_SIZE + 50u];
+    if ((parley_decode_snapshot(snap, sizeof(snap), j->genesis.session_id, &sn, ssig) == 0) && (sn.slot == p) && (sn.tick == st_)) {
+      const size_t sbn = parley_encode_snapshot_body(&sn, sbody, sizeof(sbody));
+      if ((sbn != 0u) && (pj_verify(j, PARLEY_SERVER_SLOT, ssig, PARLEY_SIGN_SNAP, sbody, sbn) == 1)) pl->chal_tick = sn.tick;
+    }
   }
   return 0;
 }
@@ -769,7 +782,10 @@ static int pj_verdict(const parley_judge_t *j, const parley_judge_case_t *c, uin
   }
   const uint32_t kd = kl + 1u;
   if (!pl->has_stall || (pl->stall_chunk != kd)) return 2;        /* HasStallInInbox(p, kd) */
-  if (pl->inbox_order == PARLEY_INBOX_CHALLENGE_FIRST) return 2;
+  /* CHALLENGE_FIRST slashes only on a valid challenge (spec ChallengeValid): the claimed chunk is
+   * the one the stall is about or a later one, and the attached server snapshot is past T_allow
+   * of the claimed chunk */
+  if ((pl->inbox_order == PARLEY_INBOX_CHALLENGE_FIRST) && (pl->chal_tick != 0u) && (pl->chal_k >= kl) && (pl->chal_tick > pj_t_allow(j, pl->chal_k))) return 2;
   if (pl->has_inbox_ack && (pl->inbox_ack_chunk >= kd)) return 1;  /* HasInboxAck(p, kd) */
   return 0;
 }

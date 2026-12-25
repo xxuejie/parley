@@ -3,7 +3,7 @@
 #
 #   pull requests and pushes to main:
 #     tests (clang + gcc, ASan/UBSan) + Judge vectors   strip gate, libFuzzer, wasm32 runtime, MSan
-#     TLC trace replay (31 runs) + 19 goldens           exhaustive TLC: tla-fast + tla-sim
+#     TLC trace replay (6 + 27 runs) + 21 goldens        exhaustive TLC: Honest, ByzServerNone, ByzPlayers, simulation
 #     DST swarm (1500 runs, 30 replays)                 CBMC (84 light harnesses + regression)
 #   pushes to main, nightly (03:17 UTC) and manual runs additionally:
 #     exhaustive TLC on all 6 configs (BothByz alone is 1-2 h on 4 cores)
@@ -104,7 +104,7 @@ jobs:
           path: build/traces/
 
   tla-fast:
-    name: exhaustive TLC (Honest, ByzServerNone, ByzPlayers) + scaled simulation
+    name: exhaustive TLC (Honest, ByzServerNone) + scaled simulation
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -114,13 +114,28 @@ jobs:
       - uses: ./.github/actions/setup-tlc
         with:
           heap: 10g
-      - run: make tla-fast tla-sim
+      - run: make tla-honest tla-byz-server-none tla-sim
+
+  # the honest-server config is the "no false slash" guard (Byzantine player: equivocation, ack
+  # withholding, disconnect, witness framing, bare challenges): ~18M distinct states
+  tla-byz-players:
+    name: "exhaustive TLC (ByzPlayers: honest server never slashed)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ./.github/actions/setup-tlc
+        with:
+          heap: 10g
+      - run: make tla-byz-players
 
   tla-full:
     name: exhaustive TLC, all 6 configs (incl. BothByz)
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 480
     steps:
       - uses: actions/checkout@v4
         with:

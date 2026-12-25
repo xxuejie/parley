@@ -207,6 +207,9 @@ JudgeStates ==
 \* yet), STALL_FIRST (a CheckpointStall was published before any challenge), CHALLENGE_FIRST
 \* (the player challenged before any stall was published; sticky, see ForfeitVerdict).
 InboxOrders == {"NONE", "STALL_FIRST", "CHALLENGE_FIRST"}
+NoChal == [kind |-> "NONE"]
+ChalRec(k, tick) == [kind |-> "CHAL", k |-> k, tick |-> tick]
+InboxChals == {NoChal} \union [kind : {"CHAL"}, k : 0..MaxChunks, tick : 0..MaxTicks]
 
 \* Datagrams (Channel 2); everything else is reliable (Channel 0) or on the inbox.
 IsUnreliable(m) == m.kind \in {"WIN", "SNAP"}
@@ -238,6 +241,10 @@ VARIABLES
   \* The inbox (host-owned, total order per player; see ServerPublishStall / PlayerRecvSnap / PlayerFetchInbox):
   \*   inbox_stall[p]  the unresolved CheckpointStall published for p (NoCkpt if none)
   \*   inbox_order[p]  NONE / STALL_FIRST / CHALLENGE_FIRST, as the inbox recorded it
+  \*   inbox_chal[p]   the challenge on record: NONE, or the claimed k and the server-signed
+  \*                  snapshot tick it attached (a challenge without valid evidence is no
+  \*                  evidence: CHALLENGE_FIRST only slashes when ChallengeValid holds)
+  \*   last_snap[p]    newest snapshot tick p received (the evidence a challenge can carry)
   \*   inbox_ack[p]    the latest ack p posted to the inbox (NoAck if none)
   \*   inbox_hb[p]     server tick of p's latest heartbeat, reset to 0 on every PRESENT tick of p
   \* The witness: witness_ticks[p] ticks of p the witness saw on time; excused_ticks[p]
@@ -249,18 +256,18 @@ VARIABLES
   server_tick, match_over, end_tick, forfeited, consec_missing,
   canon_log, k_last, stalled, server_windows, used_windows,
   server_receipted, issued_ckpts, best_ack, server_gone,
-  sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
+  sent, send_tick, k_acked, connected, receipted, last_snap, ckpts_recv, protested,
   issued_acks, equiv_proven,
-  net, inbox_stall, inbox_order, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
+  net, inbox_stall, inbox_order, inbox_chal, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
   judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
   server_slashed, withheld, byz_ops, byz_p_ops
 vars == <<
   server_tick, match_over, end_tick, forfeited, consec_missing,
   canon_log, k_last, stalled, server_windows, used_windows,
   server_receipted, issued_ckpts, best_ack, server_gone,
-  sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
+  sent, send_tick, k_acked, connected, receipted, last_snap, ckpts_recv, protested,
   issued_acks, equiv_proven,
-  net, inbox_stall, inbox_order, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
+  net, inbox_stall, inbox_order, inbox_chal, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
   judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
   server_slashed, withheld, byz_ops, byz_p_ops
 >>
@@ -307,6 +314,18 @@ HasPendingStallAck(p) ==
   /\ ~HasInboxAck(p, inbox_stall[p].chunk)
   /\ \/ (inbox_stall[p].chunk = k_acked[p] + 1 /\ inbox_stall[p] \notin ckpts_recv[p])
      \/ (\E a \in issued_acks[p] : a.chunk >= inbox_stall[p].chunk)
+
+\* A challenge on record is evidence only if it attached a server-signed snapshot past TAllow
+\* of the chunk it claims (the server was past T_allow(k) without delivering k+1) and that
+\* chunk is the one the stall is about, or a later one (a server that "lost" the player's
+\* latest ack judges the stall at a smaller kl and must not dodge the challenge). A bare or
+\* stale challenge slashes nobody: for an honest server every snapshot a player can hold
+\* while no stall is on record is at most TAllow of the chunk the player had acked, so a
+\* Byzantine player can only "validate" a challenge for a chunk SMALLER than that, never >= kl.
+ChallengeValid(p, kl) ==
+  /\ inbox_chal[p].kind = "CHAL"
+  /\ inbox_chal[p].k >= kl
+  /\ inbox_chal[p].tick > TAllow(inbox_chal[p].k)
 
 \* Witness threshold check (J7/J8): ticks frozen inside a properly published
 \* stall interval (Stall before Challenge, before InboxAck) are excused
@@ -371,6 +390,8 @@ Init ==
   /\ net              = {}
   /\ inbox_stall      = [p \in Players |-> NoCkpt]
   /\ inbox_order      = [p \in Players |-> "NONE"]
+  /\ inbox_chal       = [p \in Players |-> NoChal]
+  /\ last_snap        = [p \in Players |-> 0]
   /\ inbox_ack        = [p \in Players |-> NoAck]
   /\ inbox_hb         = [p \in Players |-> 0]
   /\ witness_ticks    = [p \in Players |-> {}]
@@ -410,6 +431,8 @@ TypeOK ==
   /\ protested \in [Players -> BOOLEAN]
   /\ equiv_proven \in [Players -> BOOLEAN]
   /\ inbox_order \in [Players -> InboxOrders]
+  /\ inbox_chal  \in [Players -> InboxChals]
+  /\ last_snap   \in [Players -> 0..MaxTicks]
   /\ inbox_hb \in [Players -> 0..MaxTicks]
   /\ witness_ticks \in [Players -> SUBSET Ticks]
   /\ excused_ticks \in [Players -> SUBSET Ticks]
@@ -462,14 +485,11 @@ PlayerSendInput(p) ==
                 /\ equiv_proven' = equiv_proven
                 /\ net' = net \cup {w}
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks,
-       inbox_stall, inbox_order, inbox_ack, inbox_hb, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_ops, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      used_windows, server_receipted, issued_ckpts, best_ack, server_gone, k_acked, connected,
+      receipted, ckpts_recv, protested, issued_acks, inbox_stall, inbox_order, inbox_chal, inbox_ack,
+      inbox_hb, excused_ticks, judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
+      server_slashed, withheld, byz_ops, byz_p_ops, last_snap
      >>
 
 \* PlayerRecvSnap: receive a signed receipt. Its present set is added to the player's own
@@ -487,21 +507,22 @@ PlayerRecvSnap(p) ==
        \* Discard older in-flight snapshots superseded by s (UDP seq ordering)
        /\ net' = net \ {m \in net : m.kind = "SNAP" /\ m.to = p /\ m.tick <= s.tick}
        /\ receipted' = [receipted EXCEPT ![p] = @ \cup s.present]
+       /\ last_snap' = [last_snap EXCEPT ![p] = MAX2(@, s.tick)]
+       \* the challenge carries the snapshot that justifies it: the claimed chunk and s itself
        /\ IF /\ StallPub # "NONE"
              /\ s.tick > TAllow(k_acked[p])
              /\ ~(\E c \in ckpts_recv[p] : c.chunk = k_acked[p] + 1)
              /\ inbox_order[p] = "NONE"
-          THEN inbox_order' = [inbox_order EXCEPT ![p] = "CHALLENGE_FIRST"]
-          ELSE inbox_order' = inbox_order
+          THEN /\ inbox_order' = [inbox_order EXCEPT ![p] = "CHALLENGE_FIRST"]
+               /\ inbox_chal'  = [inbox_chal EXCEPT ![p] = ChalRec(k_acked[p], s.tick)]
+          ELSE /\ inbox_order' = inbox_order
+               /\ inbox_chal'  = inbox_chal
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, server_windows, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       sent, send_tick, k_acked, connected, ckpts_recv, protested,
-       issued_acks, equiv_proven,
-       inbox_stall, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_ops, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      server_windows, used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent,
+      send_tick, k_acked, connected, ckpts_recv, protested, issued_acks, equiv_proven, inbox_stall,
+      inbox_ack, inbox_hb, witness_ticks, excused_ticks, judge_state, settled, settled_forfeit,
+      tail_judged, judged_k_last, server_slashed, withheld, byz_ops, byz_p_ops
      >>
 
 \* CkptValidForPlayer: what a client checks before acking checkpoint c.
@@ -569,14 +590,11 @@ PlayerRecvCkpt(p) ==
                      /\ issued_acks' = issued_acks
                      /\ net' = net \ {m}
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, server_windows, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       sent, send_tick, connected, receipted,
-       equiv_proven,
-       inbox_stall, inbox_order, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_ops, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      server_windows, used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent,
+      send_tick, connected, receipted, equiv_proven, inbox_stall, inbox_order, inbox_chal, inbox_ack,
+      inbox_hb, witness_ticks, excused_ticks, judge_state, settled, settled_forfeit, tail_judged,
+      judged_k_last, server_slashed, withheld, byz_ops, byz_p_ops, last_snap
      >>
 
 \* PlayerFetchInbox: respond to the CheckpointStall published for p.
@@ -619,14 +637,11 @@ PlayerFetchInbox(p) ==
   \* The in-transit Channel-0 copy of the embedded checkpoint (if any) stays in net: the
   \* transport is the host's; PlayerRecvCkpt ignores it later because its chunk is <= k_acked.
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, server_windows, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       sent, send_tick, connected, receipted,
-       equiv_proven,
-       net, inbox_stall, inbox_order, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_ops, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      server_windows, used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent,
+      send_tick, connected, receipted, equiv_proven, net, inbox_stall, inbox_order, inbox_chal,
+      witness_ticks, excused_ticks, judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
+      server_slashed, withheld, byz_ops, byz_p_ops, last_snap
      >>
 
 \* PlayerSendHeartbeat: a connected honest player that is still sending inputs but
@@ -646,14 +661,12 @@ PlayerSendHeartbeat(p) ==
   /\ ~HasHeartbeatInWindow(p, server_tick + 1)
   /\ inbox_hb' = [inbox_hb EXCEPT ![p] = server_tick]
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, server_windows, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks, equiv_proven,
-       net, inbox_stall, inbox_order, inbox_ack, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_ops, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      server_windows, used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent,
+      send_tick, k_acked, connected, receipted, ckpts_recv, protested, issued_acks, equiv_proven, net,
+      inbox_stall, inbox_order, inbox_chal, inbox_ack, witness_ticks, excused_ticks, judge_state,
+      settled, settled_forfeit, tail_judged, judged_k_last, server_slashed, withheld, byz_ops,
+      byz_p_ops, last_snap
      >>
 
 (***************************************************************************)
@@ -677,14 +690,11 @@ NetDeliverWin ==
        /\ equiv_proven' = [equiv_proven EXCEPT ![m.signer] =
             @ \/ (\E w2 \in (server_windows[m.signer] \cup used_windows[m.signer]) : WindowsConflict(m, w2))]
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks,
-       inbox_stall, inbox_order, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_ops, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent, send_tick, k_acked,
+      connected, receipted, ckpts_recv, protested, issued_acks, inbox_stall, inbox_order, inbox_chal,
+      inbox_ack, inbox_hb, witness_ticks, excused_ticks, judge_state, settled, settled_forfeit,
+      tail_judged, judged_k_last, server_slashed, withheld, byz_ops, byz_p_ops, last_snap
      >>
 
 \* Drop an unreliable WIN packet when Lossy = TRUE
@@ -697,14 +707,12 @@ NetDrop ==
        /\ m.kind = "WIN"
        /\ net' = net \ {m}
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, server_windows, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks, equiv_proven,
-       inbox_stall, inbox_order, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_ops, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      server_windows, used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent,
+      send_tick, k_acked, connected, receipted, ckpts_recv, protested, issued_acks, equiv_proven,
+      inbox_stall, inbox_order, inbox_chal, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
+      judge_state, settled, settled_forfeit, tail_judged, judged_k_last, server_slashed, withheld,
+      byz_ops, byz_p_ops, last_snap
      >>
 
 (***************************************************************************)
@@ -742,14 +750,12 @@ ServerPublishStall(p) ==
                    THEN [inbox_order EXCEPT ![p] = "STALL_FIRST"]
                    ELSE inbox_order
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, server_windows, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks, equiv_proven,
-       net, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_ops, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      server_windows, used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent,
+      send_tick, k_acked, connected, receipted, ckpts_recv, protested, issued_acks, equiv_proven, net,
+      inbox_chal, inbox_ack, inbox_hb, witness_ticks, excused_ticks, judge_state, settled,
+      settled_forfeit, tail_judged, judged_k_last, server_slashed, withheld, byz_ops, byz_p_ops,
+      last_snap
      >>
 
 \* ServerRecvAck: absorb the newest ack of some player, from Channel 0 or from the inbox.
@@ -789,14 +795,11 @@ ServerRecvAck ==
                    ELSE /\ inbox_stall' = inbox_stall
                         /\ inbox_order' = inbox_order
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log,
-       server_receipted, issued_ckpts, server_gone,
-       sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks, equiv_proven,
-       inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_ops, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, server_receipted,
+      issued_ckpts, server_gone, sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
+      issued_acks, equiv_proven, inbox_ack, inbox_hb, witness_ticks, excused_ticks, judge_state,
+      settled, settled_forfeit, tail_judged, judged_k_last, server_slashed, withheld, byz_ops,
+      byz_p_ops, inbox_chal, last_snap
      >>
 
 \* The windows of p that can supply tick t: they cover t and agree with every earlier tick
@@ -935,12 +938,15 @@ ServerAdvanceTick ==
                /\ issued_ckpts'     = (IF emitCkptWith(outcome) THEN issued_ckpts \cup {ckptRecWith(outcome)} ELSE issued_ckpts)
                /\ net'              = (prunedNet \cup ckptMsgsWith(outcome) \cup snapMsgs \cup retxMsgs)
                \* a tick p spends frozen under a properly published, unanswered, unchallenged
-               \* stall is excused from the witness slash (J8): the stall, not p, caused it
+               \* stall is excused from the witness slash (J8): the stall, not p, caused it.
+               \* A challenge on record blocks the excuse only if it is valid for this stall: a
+               \* bare (fake) challenge neither slashes nor un-excuses.
                /\ excused_ticks'    = [p \in Players |->
                     IF /\ isStalled[p]
                     /\ StallPub # "NONE"
                     /\ HasStallInInbox(p, k_last[p] + 1)
-                    /\ inbox_order[p] = "STALL_FIRST"
+                    /\ (inbox_order[p] = "STALL_FIRST"
+                         \/ (inbox_order[p] = "CHALLENGE_FIRST" /\ ~ChallengeValid(p, k_last[p])))
                     /\ ~HasInboxAck(p, k_last[p] + 1)
                     THEN excused_ticks[p] \cup {t}
                     ELSE excused_ticks[p]]
@@ -948,13 +954,10 @@ ServerAdvanceTick ==
                /\ inbox_hb'         = [p \in Players |->
                     IF newConsec[p] = 0 THEN 0 ELSE inbox_hb[p]])
   /\ UNCHANGED <<
-       k_last,
-       best_ack, server_gone,
-       sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks, equiv_proven,
-       inbox_stall, inbox_order, inbox_ack, witness_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_ops, byz_p_ops
+      k_last, best_ack, server_gone, sent, send_tick, k_acked, connected, receipted, last_snap,
+      ckpts_recv, protested, issued_acks, equiv_proven, inbox_stall, inbox_order, inbox_chal,
+      inbox_ack, witness_ticks, judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
+      server_slashed, withheld, byz_ops, byz_p_ops
      >>
 
 (***************************************************************************)
@@ -1006,14 +1009,11 @@ ByzServerForge(p) ==
        /\ canon_log[p][t] # c
        /\ canon_log' = [canon_log EXCEPT ![p][t] = c]
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       k_last, stalled, server_windows, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks, equiv_proven,
-       net, inbox_stall, inbox_order, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, k_last, stalled, server_windows,
+      used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent, send_tick, k_acked,
+      connected, receipted, ckpts_recv, protested, issued_acks, equiv_proven, net, inbox_stall,
+      inbox_order, inbox_chal, inbox_ack, inbox_hb, witness_ticks, excused_ticks, judge_state, settled,
+      settled_forfeit, tail_judged, judged_k_last, server_slashed, withheld, byz_p_ops, last_snap
      >>
 
 \* RetroDrop: after receipting tick t of p as PRESENT (p may have seen the receipt), mark
@@ -1031,14 +1031,11 @@ ByzServerRetroDrop(p) ==
        /\ canon_log[p][t] \notin {"NONE", "MISSING"}
        /\ canon_log' = [canon_log EXCEPT ![p][t] = "MISSING"]
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       k_last, stalled, server_windows, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks, equiv_proven,
-       net, inbox_stall, inbox_order, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, k_last, stalled, server_windows,
+      used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent, send_tick, k_acked,
+      connected, receipted, ckpts_recv, protested, issued_acks, equiv_proven, net, inbox_stall,
+      inbox_order, inbox_chal, inbox_ack, inbox_hb, witness_ticks, excused_ticks, judge_state, settled,
+      settled_forfeit, tail_judged, judged_k_last, server_slashed, withheld, byz_p_ops, last_snap
      >>
 
 \* Equivocate: send honest player p a second checkpoint for a chunk already issued, equal
@@ -1060,14 +1057,12 @@ ByzServerEquivocate(p) ==
              /\ issued_ckpts' = issued_ckpts \cup {alt}
              /\ net' = net \cup {msg}
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, server_windows, used_windows,
-       server_receipted, best_ack, server_gone,
-       sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks, equiv_proven,
-       inbox_stall, inbox_order, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      server_windows, used_windows, server_receipted, last_snap, best_ack, server_gone, sent,
+      send_tick, k_acked, connected, receipted, ckpts_recv, protested, issued_acks, equiv_proven,
+      inbox_stall, inbox_order, inbox_chal, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
+      judge_state, settled, settled_forfeit, tail_judged, judged_k_last, server_slashed, withheld,
+      byz_p_ops
      >>
 
 \* WithholdCkpt: remove the un-acked, non-final checkpoint of chunk k_acked+1 in transit to
@@ -1089,14 +1084,12 @@ ByzServerWithholdCkpt(p) ==
        /\ net' = net \ {m}
        /\ withheld' = [withheld EXCEPT ![p] = TRUE]
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, server_windows, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks, equiv_proven,
-       inbox_stall, inbox_order, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      server_windows, used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent,
+      send_tick, k_acked, connected, receipted, ckpts_recv, protested, issued_acks, equiv_proven,
+      inbox_stall, inbox_order, inbox_chal, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
+      judge_state, settled, settled_forfeit, tail_judged, judged_k_last, server_slashed, byz_p_ops,
+      last_snap
      >>
 
 \* LiveCensor: drop a window of p the server already received, while it still has an
@@ -1115,14 +1108,11 @@ ByzServerLiveCensor(p) ==
        /\ \E t \in WindowTicks(w) : t > server_tick
        /\ server_windows' = [server_windows EXCEPT ![p] = @ \ {w}]
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks, equiv_proven,
-       net, inbox_stall, inbox_order, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent, send_tick, k_acked,
+      connected, receipted, ckpts_recv, protested, issued_acks, equiv_proven, net, inbox_stall,
+      inbox_order, inbox_chal, inbox_ack, inbox_hb, witness_ticks, excused_ticks, judge_state, settled,
+      settled_forfeit, tail_judged, judged_k_last, server_slashed, withheld, byz_p_ops, last_snap
      >>
 
 \* StallForever: the server crashes or stops responding for good; only JudgeTimeoutVoid is
@@ -1138,14 +1128,11 @@ ByzServerStallForever ==
   /\ server_tick \in {1, K}
   /\ server_gone' = TRUE
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, server_windows, used_windows,
-       server_receipted, issued_ckpts, best_ack,
-       sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks, equiv_proven,
-       net, inbox_stall, inbox_order, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      server_windows, used_windows, server_receipted, issued_ckpts, best_ack, sent, send_tick, k_acked,
+      connected, receipted, ckpts_recv, protested, issued_acks, equiv_proven, net, inbox_stall,
+      inbox_order, inbox_chal, inbox_ack, inbox_hb, witness_ticks, excused_ticks, judge_state, settled,
+      settled_forfeit, tail_judged, judged_k_last, server_slashed, withheld, byz_p_ops, last_snap
      >>
 
 (***************************************************************************)
@@ -1176,14 +1163,11 @@ ByzPlayerWithholdAck(p) ==
        /\ net' = net \ {m}
        /\ ckpts_recv' = [ckpts_recv EXCEPT ![p] = @ \cup {m.ckpt}]
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, server_windows, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       sent, send_tick, k_acked, connected, receipted, protested,
-       issued_acks, equiv_proven,
-       inbox_stall, inbox_order, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      server_windows, used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent,
+      send_tick, k_acked, connected, receipted, protested, issued_acks, equiv_proven, inbox_stall,
+      inbox_order, inbox_chal, inbox_ack, inbox_hb, witness_ticks, excused_ticks, judge_state, settled,
+      settled_forfeit, tail_judged, judged_k_last, server_slashed, withheld, byz_ops, last_snap
      >>
 
 \* Equivocate: sign a second window carrying a different command for a tick already sent.
@@ -1204,14 +1188,12 @@ ByzPlayerEquivocate(p) ==
              /\ w \notin server_windows[p]
              /\ net' = net \cup {w}
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, server_windows, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks, equiv_proven,
-       inbox_stall, inbox_order, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      server_windows, used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent,
+      send_tick, k_acked, connected, receipted, ckpts_recv, protested, issued_acks, equiv_proven,
+      inbox_stall, inbox_order, inbox_chal, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
+      judge_state, settled, settled_forfeit, tail_judged, judged_k_last, server_slashed, withheld,
+      byz_ops, last_snap
      >>
 
 \* Disconnect: the player goes offline (no more inputs, receives nothing). Its inputs go
@@ -1225,14 +1207,12 @@ ByzPlayerDisconnect(p) ==
   /\ connected[p]
   /\ connected' = [connected EXCEPT ![p] = FALSE]
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, server_windows, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       sent, send_tick, k_acked, receipted, ckpts_recv, protested,
-       issued_acks, equiv_proven,
-       net, inbox_stall, inbox_order, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      server_windows, used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent,
+      send_tick, k_acked, receipted, ckpts_recv, protested, issued_acks, equiv_proven, net,
+      inbox_stall, inbox_order, inbox_chal, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
+      judge_state, settled, settled_forfeit, tail_judged, judged_k_last, server_slashed, withheld,
+      byz_ops, last_snap
      >>
 
 \* FrameWitness (WitnessOn only): keep sending witnessed inputs past TAllow while
@@ -1261,14 +1241,11 @@ ByzPlayerFrameWitness(p) ==
         /\ equiv_proven' = [equiv_proven EXCEPT ![p] =
              @ \/ (\E w2 \in (server_windows[p] \cup used_windows[p]) : WindowsConflict(w, w2))]
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks,
-       net, inbox_stall, inbox_order, inbox_ack, inbox_hb, excused_ticks,
-       judge_state, settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      used_windows, server_receipted, issued_ckpts, best_ack, server_gone, k_acked, connected,
+      receipted, ckpts_recv, protested, issued_acks, net, inbox_stall, inbox_order, inbox_chal,
+      inbox_ack, inbox_hb, excused_ticks, judge_state, settled, settled_forfeit, tail_judged,
+      judged_k_last, server_slashed, withheld, byz_ops, last_snap
      >>
 
 (***************************************************************************)
@@ -1413,7 +1390,7 @@ ForfeitVerdict(p, claimed_log, claimed_end, kl_map) ==
                ELSE \* StallPub \in {"INBOX", "WITNESS"}
                     LET kd == kl + 1
                     IN IF ~HasStallInInbox(p, kd) THEN "SLASH"
-                       ELSE IF inbox_order[p] = "CHALLENGE_FIRST" THEN "SLASH"
+                       ELSE IF inbox_order[p] = "CHALLENGE_FIRST" /\ ChallengeValid(p, kl) THEN "SLASH"
                        ELSE IF HasInboxAck(p, kd) THEN "DISPUTED"
                        ELSE "OK"
 
@@ -1499,13 +1476,11 @@ JudgeSettle ==
                                 /\ tail_judged'     = tail_sub
                                 /\ judged_k_last'   = kl_map
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, server_windows, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks, equiv_proven,
-       net, inbox_stall, inbox_order, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       withheld, byz_ops, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      server_windows, used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent,
+      send_tick, k_acked, connected, receipted, ckpts_recv, protested, issued_acks, equiv_proven, net,
+      inbox_stall, inbox_order, inbox_chal, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
+      withheld, byz_ops, byz_p_ops, last_snap
      >>
 
 \* JudgeTimeoutVoid: the server is gone, so any player can void the match; stakes are
@@ -1515,14 +1490,12 @@ JudgeTimeoutVoid ==
   /\ server_gone
   /\ judge_state' = "VOID_TIMEOUT"
   /\ UNCHANGED <<
-       server_tick, match_over, end_tick, forfeited, consec_missing,
-       canon_log, k_last, stalled, server_windows, used_windows,
-       server_receipted, issued_ckpts, best_ack, server_gone,
-       sent, send_tick, k_acked, connected, receipted, ckpts_recv, protested,
-       issued_acks, equiv_proven,
-       net, inbox_stall, inbox_order, inbox_ack, inbox_hb, witness_ticks, excused_ticks,
-       settled, settled_forfeit, tail_judged, judged_k_last,
-       server_slashed, withheld, byz_ops, byz_p_ops
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      server_windows, used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent,
+      send_tick, k_acked, connected, receipted, ckpts_recv, protested, issued_acks, equiv_proven, net,
+      inbox_stall, inbox_order, inbox_chal, inbox_ack, inbox_hb, witness_ticks, excused_ticks, settled,
+      settled_forfeit, tail_judged, judged_k_last, server_slashed, withheld, byz_ops, byz_p_ops,
+      last_snap
      >>
 
 \* Terminal stuttering once the Judge has resolved the match (prevents spurious TLC deadlock
@@ -1550,11 +1523,41 @@ ByzServerAction ==
         \/ ByzServerLiveCensor(p))
   \/ ByzServerStallForever
 
+\* FakeChallenge: a Byzantine player posts a StallChallenge with no right to do so, attaching
+\* the newest snapshot it did receive (signatures are perfect, so nothing else could verify)
+\* and claiming the chunk it has acked, the plausible lie. The inbox takes the order
+\* (CHALLENGE_FIRST) but the Judge only slashes on a challenge whose evidence fits the stall
+\* being judged (ChallengeValid): for an honest server every snapshot past TAllow(k_acked)
+\* comes after the stall, so while no stall is on record the attached tick is never past
+\* TAllow of any chunk >= the server's k_last. (Claiming a smaller chunk is the only other
+\* lie that could pass the tick test, and it fails k >= kl; claiming a larger one fails it too.)
+\* Bounded by MaxByzPlayerOps like the other player faults.
+ByzPlayerFakeChallenge(p) ==
+  /\ p \in ByzPlayers
+  /\ byz_p_ops < MaxByzPlayerOps
+  /\ byz_p_ops' = byz_p_ops + 1
+  /\ judge_state = "OPEN"
+  /\ ~match_over
+  /\ connected[p]
+  /\ StallPub # "NONE"
+  /\ inbox_order[p] = "NONE"
+  /\ last_snap[p] > 0
+  /\ inbox_order' = [inbox_order EXCEPT ![p] = "CHALLENGE_FIRST"]
+  /\ inbox_chal'  = [inbox_chal EXCEPT ![p] = ChalRec(k_acked[p], last_snap[p])]
+  /\ UNCHANGED <<
+      server_tick, match_over, end_tick, forfeited, consec_missing, canon_log, k_last, stalled,
+      server_windows, used_windows, server_receipted, issued_ckpts, best_ack, server_gone, sent,
+      send_tick, k_acked, connected, receipted, last_snap, ckpts_recv, protested, issued_acks,
+      equiv_proven, net, inbox_stall, inbox_ack, inbox_hb, witness_ticks, excused_ticks, judge_state,
+      settled, settled_forfeit, tail_judged, judged_k_last, server_slashed, withheld, byz_ops
+     >>
+
 ByzPlayerAction(p) ==
   \/ ByzPlayerWithholdAck(p)
   \/ ByzPlayerEquivocate(p)
   \/ ByzPlayerDisconnect(p)
   \/ ByzPlayerFrameWitness(p)
+  \/ ByzPlayerFakeChallenge(p)
 
 \* The next-state relation: every honest action, every Byzantine action (gated by its
 \* constants and budgets), the Judge, and terminal stuttering. Player and network actions

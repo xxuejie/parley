@@ -883,14 +883,21 @@ static int client_recv_snapshot(parley_channel_t *ch, const uint8_t *framed, siz
   }
   if ((ch->cfg.stall_publication != PARLEY_STALL_NONE) && (s.tick > t_allow(ch, ch->k_acked)) && !got_next && (ch->inbox_order == PARLEY_INBOX_NONE) && !ch->stall_cached_valid) {
     if (tx_free(ch) == 0u) return PARLEY_ERR_FULL;
-    uint8_t cbody[1u + PARLEY_SESSION_ID_SIZE + 8u];
+    /* the evidence travels with the claim: this very snapshot, payload stripped (not signed) */
+    parley_snapshot_t stripped = s;
+    stripped.payload_len = 0u;
+    uint8_t snapmsg[PARLEY_CHALLENGE_SNAP_SIZE];
+    if (parley_encode_snapshot(&stripped, sig, snapmsg, sizeof(snapmsg)) != PARLEY_CHALLENGE_SNAP_SIZE) return PARLEY_ERR_CRYPTO;
+    uint8_t cbody[1u + PARLEY_SESSION_ID_SIZE + 8u + PARLEY_CHALLENGE_SNAP_SIZE];
     uint8_t cmsg[PARLEY_CHALLENGE_SIZE];
     uint8_t csig[PARLEY_SIG_SIZE];
-    const size_t cbn = parley_encode_challenge_body(ch->cfg.my_slot, ch->genesis.session_id, ch->k_acked, s.tick, cbody, sizeof(cbody));
+    const size_t cbn = parley_encode_challenge_body(ch->cfg.my_slot, ch->genesis.session_id, ch->k_acked, s.tick, snapmsg, cbody, sizeof(cbody));
     if ((cbn == 0u) || (sign_as(ch, PARLEY_SIGN_CHALLENGE, cbody, cbn, csig) != 0)) return PARLEY_ERR_CRYPTO;
     memcpy(cmsg, cbody, cbn);
     memcpy(cmsg + cbn, csig, PARLEY_SIG_SIZE);
     ch->inbox_order = PARLEY_INBOX_CHALLENGE_FIRST;
+    ch->chal_k = ch->k_acked;
+    ch->chal_tick = s.tick;
     if (tx_push_frame(ch, PARLEY_SERVER_SLOT, PARLEY_DELIVERY_INBOX, PARLEY_MSG_CHALLENGE, cmsg, sizeof(cmsg)) != PARLEY_OK) {
       ch->inbox_order = PARLEY_INBOX_NONE;
       return PARLEY_ERR_FULL;
@@ -1155,11 +1162,20 @@ int parley_channel_recv(parley_channel_t *ch, uint8_t from_slot, parley_delivery
           return PARLEY_OK; /* no modeled effect */
         }
         case PARLEY_MSG_CHALLENGE: {
-          uint8_t slot, sid[32], sig[PARLEY_SIG_SIZE];
+          uint8_t slot, sid[32], sig[PARLEY_SIG_SIZE], snap[PARLEY_CHALLENGE_SNAP_SIZE], ssig[PARLEY_SIG_SIZE];
           uint32_t ka, st;
-          if ((parley_decode_challenge(msg, n, &slot, sid, &ka, &st, sig) != 0) || (slot != from_slot)) return PARLEY_OK;
-          if (verify_from(ch, from_slot, sig, PARLEY_SIGN_CHALLENGE, msg, n - PARLEY_SIG_SIZE) == 1) ch->challenge_seen[from_slot] = 1u;
-          return PARLEY_OK; /* no modeled effect */
+          if ((parley_decode_challenge(msg, n, &slot, sid, &ka, &st, snap, sig) != 0) || (slot != from_slot)) return PARLEY_OK;
+          if (verify_from(ch, from_slot, sig, PARLEY_SIGN_CHALLENGE, msg, n - PARLEY_SIG_SIZE) != 1) return PARLEY_OK;
+          /* the embedded snapshot must be one of ours, addressed to the challenger, and match snap_tick */
+          parley_snapshot_t sn;
+          uint8_t sbody[PARLEY_SESSION_ID_SIZE + 50u];
+          if (parley_decode_snapshot(snap, sizeof(snap), ch->genesis.session_id, &sn, ssig) != 0) return PARLEY_OK;
+          const size_t sbn = parley_encode_snapshot_body(&sn, sbody, sizeof(sbody));
+          if ((sbn == 0u) || (sn.slot != slot) || (sn.tick != st) || (verify_from(ch, PARLEY_SERVER_SLOT, ssig, PARLEY_SIGN_SNAP, sbody, sbn) != 1)) return PARLEY_OK;
+          ch->challenge_seen[from_slot] = 1u;
+          ch->challenge_k[from_slot] = ka;
+          ch->challenge_tick[from_slot] = sn.tick;
+          return PARLEY_OK; /* the Judge decides what the challenge is worth */
         }
         case PARLEY_MSG_CKPT_REQUEST: {
           uint32_t kk;

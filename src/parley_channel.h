@@ -96,7 +96,10 @@ struct parley_channel {
   uint8_t *equiv_ev[PARLEY_MAX_PLAYERS][2];  /* the two conflicting signed windows (evidence for the Judge) */
   uint16_t equiv_ev_len[PARLEY_MAX_PLAYERS][2];
   uint32_t inbox_hb_view[PARLEY_MAX_PLAYERS]; /* latest heartbeat tick claimed by p (server cache, unmodeled) */
+  uint32_t chal_k, chal_tick;                 /* client: the STALL_CHALLENGE it posted (claimed chunk, snapshot tick) */
   uint8_t challenge_seen[PARLEY_MAX_PLAYERS];  /* a STALL_CHALLENGE from p was verified (server cache, unmodeled) */
+  uint32_t challenge_k[PARLEY_MAX_PLAYERS];    /* ... claiming chunk k, with a snapshot of this tick attached */
+  uint32_t challenge_tick[PARLEY_MAX_PLAYERS];
   uint32_t snap_seq[PARLEY_MAX_PLAYERS];
   int8_t last_margin[PARLEY_MAX_PLAYERS];
   uint8_t chain_commit[PARLEY_MAX_PLAYERS][PARLEY_DIGEST_SIZE]; /* running C_p(k): server for all p; client for p = my_slot */
